@@ -1,0 +1,113 @@
+# Configuration reference
+
+`vdesk-bar` reads one JSON file and has no Settings GUI.
+
+## File location
+
+- Default path: `%USERPROFILE%\.config\vdesk-bar\config.json`
+- Environment override: `VDESK_BAR_CONFIG`
+
+If the file does not exist, `vdesk-bar` runs with defaults and does not create any files until you run `vdesk-barctl init-config` or click **Open Config** in the taskbar right-click menu.
+
+## Reload and error behavior
+
+- `vdesk-bar` watches the config directory with `ReadDirectoryChangesW` (150 ms debounce), so edits and atomic saves apply automatically.
+- Run `vdesk-barctl reload-config` or click **Reload Config** to force an immediate reload.
+- Missing keys use their default values.
+- Unknown keys are ignored and listed as warnings in `vdesk-barctl doctor`.
+- Invalid JSON or invalid field values keep the last valid configuration active and report the parse error in `vdesk-barctl doctor` and the right-click menu status line.
+
+## Top-level options
+
+| Key | Type | Default | Accepted values | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `style` | string | `"dots"` | `"dots"`, `"numbers"`, `"names"` | Visual indicator style on the taskbar. |
+| `activeColor` | string | `"neutral"` | `"neutral"`, `"accent"`, `"#RRGGBB"`, `"#RGB"` | Color of the active pill. `"neutral"` tracks dark (`#D8D8D8`) and light (`#1F1F1F`) taskbar themes. `"accent"` reads the Windows accent color. |
+| `anchor` | string | `"taskbar-left"` | `"taskbar-left"`, `"taskbar-right"` | `"taskbar-left"` offsets from the left edge of the taskbar. `"taskbar-right"` aligns immediately left of `TrayNotifyWnd` on the primary taskbar or the right edge on secondary taskbars. |
+| `offsetX` | integer | `12` | Any integer (dip) | Horizontal offset in DIPs from the chosen `anchor`. |
+| `offsetY` | integer | `0` | Any integer (dip) | Vertical offset in DIPs inside the taskbar. |
+| `spacing` | string | `"regular"` | `"compact"`, `"regular"`, `"relaxed"` | Horizontal gap between desktop items: `6` dip (`compact`), `10` dip (`regular`), or `14` dip (`relaxed`). |
+| `showEmptyDesktops` | boolean | `true` | `true`, `false` | When `false`, hides inactive desktops with no qualifying open windows. The active desktop always remains visible. |
+| `showOccupiedIndicators` | boolean | `true` | `true`, `false` | In `dots` mode, renders occupied inactive dots at `0.82` opacity and empty dots at `0.34`. In `numbers` and `names` modes, draws a `3` dip dot beneath inactive occupied items. |
+| `scrollToSwitch` | boolean | `true` | `true`, `false` | Enables mouse-wheel switching over the strip (160 ms debounce). |
+| `launchAtLogin` | boolean | `false` | `true`, `false` | Reconciles `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\vdesk-bar` to the running `vdesk-bar.exe` path on startup and config reload. |
+| `showTrayIcon` | boolean | `false` | `true`, `false` | Adds a notification area icon that opens the same context menu as right-clicking the bar. |
+| `fallbackKeystrokeSwitch` | boolean | `false` | `true`, `false` | Only applies in Tier 2 registry fallback mode. When `true`, clicks and scroll steps synthesize `Win+Ctrl+Left` or `Win+Ctrl+Right` via `SendInput`. |
+| `font` | string | `"system"` | `"system"`, `"mono"`, or a font family name | Font used in `numbers` and `names` modes. `"system"` resolves to `Segoe UI Variable Text`; `"mono"` resolves to `Cascadia Mono`. |
+| `monitors` | object | `{}` | Map of monitor key to override object | Optional per-monitor placement and visibility overrides. See [Per-monitor overrides](#per-monitor-overrides). |
+
+## Per-monitor overrides
+
+Leave `"monitors": {}` empty if you use one monitor or want every taskbar to share the top-level placement.
+
+### Monitor keys
+
+Each key under `monitors` matches a taskbar monitor by either:
+
+- **0-based monitor index** as a string: `"0"` (primary monitor), `"1"`, `"2"`, and so on.
+- **Windows display device name**: `"\\\\.\\DISPLAY1"`, `"\\\\.\\DISPLAY2"`, with backslashes escaped for JSON.
+
+Run `vdesk-barctl doctor` to print the exact index and device name for every discovered monitor:
+
+```text
+Taskbars (2):
+  [0] \\.\DISPLAY1 (primary) taskbar=0x000100F2 host=0x00130B8C dpi=96 rect=(12, 0, 52x48)
+  [1] \\.\DISPLAY2 (secondary) taskbar=0x000201A4 host=0x00190C10 dpi=144 rect=(18, 0, 78x72)
+```
+
+When both an index key and a device name key match the same monitor, fields set in the device name entry take precedence over the index entry.
+
+### Monitor override fields
+
+All fields are optional. Omitted fields inherit the top-level value.
+
+| Key | Type | Default | Accepted values | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `enabled` | boolean | `true` | `true`, `false` | Set to `false` to hide the strip on that monitor. |
+| `anchor` | string | Top-level `anchor` | `"taskbar-left"`, `"taskbar-right"` | Overrides placement side for this monitor. |
+| `offsetX` | integer | Top-level `offsetX` | Any integer (dip) | Overrides horizontal offset for this monitor. |
+| `offsetY` | integer | Top-level `offsetY` | Any integer (dip) | Overrides vertical offset for this monitor. |
+
+## Examples
+
+### Default configuration
+
+```json
+{
+  "style": "dots",
+  "activeColor": "neutral",
+  "anchor": "taskbar-left",
+  "offsetX": 12,
+  "offsetY": 0,
+  "spacing": "regular",
+  "showEmptyDesktops": true,
+  "showOccupiedIndicators": true,
+  "scrollToSwitch": true,
+  "launchAtLogin": false,
+  "showTrayIcon": false,
+  "fallbackKeystrokeSwitch": false,
+  "font": "system",
+  "monitors": {}
+}
+```
+
+### Multi-monitor setup with accent numbers
+
+```json
+{
+  "style": "numbers",
+  "activeColor": "accent",
+  "anchor": "taskbar-left",
+  "offsetX": 12,
+  "launchAtLogin": true,
+  "monitors": {
+    "1": {
+      "anchor": "taskbar-right",
+      "offsetX": 16
+    },
+    "\\\\.\\DISPLAY3": {
+      "enabled": false
+    }
+  }
+}
+```

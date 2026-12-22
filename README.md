@@ -67,7 +67,25 @@ vdesk-barctl doctor
 
 ## Configuration
 
-Default path: `%USERPROFILE%\.config\vdesk-bar\config.json` (override with `VDESK_BAR_CONFIG`).
+Default path: `%USERPROFILE%\.config\vdesk-bar\config.json` (override with `VDESK_BAR_CONFIG`). Changes hot-reload automatically. See [docs/configuration.md](docs/configuration.md) for the full configuration reference.
+
+| Key | Default | Values |
+| :--- | :--- | :--- |
+| `style` | `"dots"` | `"dots"`, `"numbers"`, `"names"` |
+| `activeColor` | `"neutral"` | `"neutral"`, `"accent"`, or hex (`"#E6E6E6"`) |
+| `anchor` | `"taskbar-left"` | `"taskbar-left"`, `"taskbar-right"` |
+| `offsetX`, `offsetY` | `12`, `0` | Integer dip offsets from `anchor` |
+| `spacing` | `"regular"` | `"compact"` (6 dip), `"regular"` (10 dip), `"relaxed"` (14 dip) |
+| `showEmptyDesktops` | `true` | Hide empty inactive desktops when `false` |
+| `showOccupiedIndicators` | `true` | Opacity cue in `dots`, sub-dot in `numbers` and `names` |
+| `scrollToSwitch` | `true` | Mouse-wheel desktop switching |
+| `launchAtLogin` | `false` | Syncs `HKCU\...\Run\vdesk-bar` |
+| `showTrayIcon` | `false` | Optional notification area icon |
+| `fallbackKeystrokeSwitch` | `false` | Synthesize `Win+Ctrl+Left/Right` in Tier 2 fallback |
+| `font` | `"system"` | `"system"`, `"mono"`, or custom font family name |
+| `monitors` | `{}` | Per-monitor overrides keyed by index (`"0"`, `"1"`) or device name (`"\\\\.\\DISPLAY1"`), supporting `enabled`, `anchor`, `offsetX`, and `offsetY` |
+
+Example with per-monitor overrides (run `vdesk-barctl doctor` to list your monitor keys):
 
 ```json
 {
@@ -75,16 +93,16 @@ Default path: `%USERPROFILE%\.config\vdesk-bar\config.json` (override with `VDES
   "activeColor": "neutral",
   "anchor": "taskbar-left",
   "offsetX": 12,
-  "offsetY": 0,
-  "spacing": "regular",
-  "showEmptyDesktops": true,
-  "showOccupiedIndicators": true,
-  "scrollToSwitch": true,
-  "launchAtLogin": false,
-  "showTrayIcon": false,
-  "fallbackKeystrokeSwitch": false,
-  "font": "system",
-  "monitors": {}
+  "launchAtLogin": true,
+  "monitors": {
+    "1": {
+      "anchor": "taskbar-right",
+      "offsetX": 16
+    },
+    "\\\\.\\DISPLAY3": {
+      "enabled": false
+    }
+  }
 }
 ```
 
@@ -94,4 +112,5 @@ Default path: `%USERPROFILE%\.config\vdesk-bar\config.json` (override with `VDES
 - `crates/vdesk-win`: Win32 taskbar host, Direct2D/DirectComposition renderer, virtual desktop worker, config watcher, and named pipe transport.
 - `crates/vdesk-bar`: GUI binary (`windows` subsystem) with single-instance mutex and IPC server.
 - `crates/vdesk-barctl`: CLI client binary.
+- `docs/configuration.md`: Full configuration reference.
 - `docs/vdesk-bar-v1-spec.md`: Full v1 specification.
