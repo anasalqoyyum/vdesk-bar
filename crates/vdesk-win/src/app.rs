@@ -115,7 +115,9 @@ thread_local! {
 
 fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
     APP_STATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
+            return None;
+        };
         borrow.as_mut().map(f)
     })
 }
@@ -714,68 +716,23 @@ impl AppState {
         }
     }
 
-    fn show_context_menu(&mut self) {
+    fn context_menu_snapshot(&self) -> (HWND, String, bool) {
         let status_line = match self.config_store.last_error() {
-            Some(_) => format!("{} — Config Error", self.snapshot.status_summary()),
+            Some(_) => format!("{} - Config Error", self.snapshot.status_summary()),
             None => self.snapshot.status_summary(),
         };
-        let status_wide = crate::sys::to_wide_null(&status_line);
-        let launch_checked = if self.config_store.config().launch_at_login {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
+        (
+            self.message_hwnd,
+            status_line,
+            self.config_store.config().launch_at_login,
+        )
+    }
 
-        let selected = unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_wide.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG as usize, w!("Open Config"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD_CONFIG as usize, w!("Reload Config"));
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_REFRESH_DESKTOPS as usize,
-                w!("Refresh Desktops"),
-            );
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING | launch_checked,
-                CMD_TOGGLE_LOGIN as usize,
-                w!("Launch at Login"),
-            );
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_COPY_DIAGNOSTICS as usize,
-                w!("Copy Diagnostics"),
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit"));
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.message_hwnd);
-            let cmd = TrackPopupMenuEx(
-                menu,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN)
-                    .0,
-                pt.x,
-                pt.y,
-                self.message_hwnd,
-                None,
-            );
-            let _ = PostMessageW(self.message_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            cmd.0 as u32
-        };
-
+    fn execute_menu_command(&mut self, selected: u32) -> Option<std::path::PathBuf> {
         match selected {
             CMD_OPEN_CONFIG => {
                 let _ = self.config_store.ensure_default_file();
-                let _ = open_file_in_shell(self.config_store.path());
+                return Some(self.config_store.path().to_path_buf());
             }
             CMD_RELOAD_CONFIG => self.reload_config(),
             CMD_REFRESH_DESKTOPS => {
@@ -797,6 +754,7 @@ impl AppState {
             },
             _ => {}
         }
+        None
     }
 
     fn sync_tray_icon(&mut self) {
@@ -845,6 +803,73 @@ impl AppState {
     }
 }
 
+fn show_context_menu_modal() {
+    // Release APP_STATE before TrackPopupMenuEx because the modal menu loop dispatches
+    // window messages back into message_wnd_proc and host_wnd_proc.
+    let Some((message_hwnd, status_line, launch_at_login)) =
+        with_app(|app| app.context_menu_snapshot())
+    else {
+        return;
+    };
+
+    let status_wide = crate::sys::to_wide_null(&status_line);
+    let launch_checked = if launch_at_login {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+
+    let selected = unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_wide.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG as usize, w!("Open Config"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD_CONFIG as usize, w!("Reload Config"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_REFRESH_DESKTOPS as usize,
+            w!("Refresh Desktops"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | launch_checked,
+            CMD_TOGGLE_LOGIN as usize,
+            w!("Launch at Login"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_COPY_DIAGNOSTICS as usize,
+            w!("Copy Diagnostics"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(message_hwnd);
+        let cmd = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN).0,
+            pt.x,
+            pt.y,
+            message_hwnd,
+            None,
+        );
+        let _ = PostMessageW(message_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        cmd.0 as u32
+    };
+
+    let open_path = with_app(|app| app.execute_menu_command(selected)).flatten();
+    if let Some(path) = open_path {
+        let _ = open_file_in_shell(&path);
+    }
+}
+
 fn register_window_classes(hinstance: windows::Win32::Foundation::HINSTANCE) -> Result<(), String> {
     unsafe {
         let msg_cls = WNDCLASSEXW {
@@ -879,6 +904,14 @@ unsafe extern "system" fn message_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_APP_TRAY_ICON {
+        let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+        if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_LBUTTONUP {
+            show_context_menu_modal();
+        }
+        return LRESULT(0);
+    }
+
     let handled = with_app(|app| {
         if msg == app.wm_taskbar_created && app.wm_taskbar_created != 0 {
             app.on_taskbar_created();
@@ -895,13 +928,6 @@ unsafe extern "system" fn message_wnd_proc(
             }
             WM_APP_IPC_REQUEST => {
                 app.drain_ipc_requests();
-                true
-            }
-            WM_APP_TRAY_ICON => {
-                let mouse_msg = (lparam.0 & 0xFFFF) as u32;
-                if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_LBUTTONUP {
-                    app.show_context_menu();
-                }
                 true
             }
             WM_DISPLAYCHANGE => {
@@ -1018,7 +1044,7 @@ unsafe extern "system" fn host_wnd_proc(
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
-            with_app(|app| app.show_context_menu());
+            show_context_menu_modal();
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
