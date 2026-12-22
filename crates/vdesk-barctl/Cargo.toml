@@ -1,0 +1,10 @@
+[package]
+name = "vdesk-barctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+vdesk-core = { path = "../vdesk-core" }
+vdesk-win = { path = "../vdesk-win" }
