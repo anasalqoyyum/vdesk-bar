@@ -1,0 +1,1053 @@
+use crate::backend::{BackendWorker, WorkerCommand};
+use crate::config_watch::ConfigWatcher;
+use crate::ipc_pipe::{IpcPipeServer, PendingIpcRequest};
+use crate::renderer::{GraphicsDevice, HostSurface, RenderOutcome};
+use crate::sys::{
+    copy_text_to_clipboard, is_reduced_motion, open_file_in_shell, read_taskbar_theme,
+    read_windows_accent, sync_launch_at_login, windows_version_and_build,
+};
+use crate::taskbar::{TaskbarInfo, compute_host_placement, discover_taskbars, format_hwnd};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use vdesk_core::layout::build_animation_targets;
+use vdesk_core::{
+    BarAnimation, BarLayout, BarStyle, ConfigStore, DesktopSnapshot, DoctorReport, IpcRequest,
+    IpcResponse, LayoutOptions, PIPE_NAME, RgbColor, TaskbarHostDiagnostics, TaskbarTheme,
+    compute_layout, px_to_dip, resolve_config_path, resolve_palette,
+};
+use windows::core::{PCWSTR, w};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HWND_TOP,
+    IDI_APPLICATION, LoadIconW, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, PA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SWP_NOACTIVATE, SetForegroundWindow,
+    SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_POINTERACTIVATE, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_VISIBLE,
+};
+
+const MSG_CLASS_NAME: PCWSTR = w!("VdeskBarMessageWindow");
+const HOST_CLASS_NAME: PCWSTR = w!("VdeskBarHostWindow");
+const SINGLE_INSTANCE_MUTEX: PCWSTR = w!(r"Local\vdesk-bar-single-instance");
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_APP_STATE_UPDATED: u32 = WM_APP + 1;
+const WM_APP_CONFIG_CHANGED: u32 = WM_APP + 2;
+const WM_APP_IPC_REQUEST: u32 = WM_APP + 3;
+const WM_APP_TRAY_ICON: u32 = WM_APP + 4;
+
+const CMD_OPEN_CONFIG: u32 = 1001;
+const CMD_RELOAD_CONFIG: u32 = 1002;
+const CMD_REFRESH_DESKTOPS: u32 = 1003;
+const CMD_TOGGLE_LOGIN: u32 = 1004;
+const CMD_COPY_DIAGNOSTICS: u32 = 1005;
+const CMD_QUIT: u32 = 1006;
+
+const SCROLL_DEBOUNCE_MS: u64 = 160;
+const TRAY_ICON_ID: u32 = 1;
+
+#[derive(Debug, Clone)]
+pub struct AppOptions {
+    pub force_fallback: bool,
+    pub app_version: String,
+}
+
+struct HostWindow {
+    host_hwnd: HWND,
+    taskbar: TaskbarInfo,
+    surface: Option<HostSurface>,
+    layout: BarLayout,
+    rect: [i32; 4],
+    hovered_index: Option<usize>,
+    tracking_leave: bool,
+}
+
+struct AppState {
+    options: AppOptions,
+    windows_version: String,
+    windows_build: String,
+    message_hwnd: HWND,
+    wm_taskbar_created: u32,
+    config_store: ConfigStore,
+    snapshot: DesktopSnapshot,
+    theme: TaskbarTheme,
+    accent: Option<RgbColor>,
+    reduced_motion: bool,
+    animation: BarAnimation,
+    start_instant: Instant,
+    last_scroll_at: Option<Instant>,
+    gfx: Option<GraphicsDevice>,
+    hosts: HashMap<isize, HostWindow>,
+    worker: BackendWorker,
+    _config_watcher: Option<ConfigWatcher>,
+    ipc_server: Option<IpcPipeServer>,
+    ipc_rx: mpsc::Receiver<PendingIpcRequest>,
+    tray_icon_active: bool,
+}
+
+thread_local! {
+    static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    APP_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        borrow.as_mut().map(f)
+    })
+}
+
+pub fn run_app(options: AppOptions) -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    // Single-instance mutex so launching twice exits quietly.
+    let mutex = unsafe {
+        CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX)
+            .map_err(|e| format!("CreateMutexW failed: {e}"))?
+    };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(mutex);
+        }
+        return Ok(());
+    }
+
+    let result = run_app_inner(options);
+
+    unsafe {
+        let _ = CloseHandle(mutex);
+    }
+    result
+}
+
+fn run_app_inner(options: AppOptions) -> Result<(), String> {
+    let hinstance = unsafe {
+        GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?
+    };
+
+    register_window_classes(hinstance.into())?;
+
+    let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+
+    let message_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            MSG_CLASS_NAME,
+            w!("vdesk-bar"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW(message) failed: {e}"))?
+    };
+
+    let config_path = resolve_config_path();
+    let config_store = ConfigStore::new(config_path.clone());
+    let _ = sync_launch_at_login(config_store.config().launch_at_login);
+
+    let (windows_version, windows_build) = windows_version_and_build();
+    let worker = BackendWorker::start(
+        message_hwnd,
+        WM_APP_STATE_UPDATED,
+        options.force_fallback,
+        config_store.config().fallback_keystroke_switch,
+    )?;
+
+    let config_watcher = ConfigWatcher::start(config_path, message_hwnd, WM_APP_CONFIG_CHANGED).ok();
+    let (ipc_tx, ipc_rx) = mpsc::channel::<PendingIpcRequest>();
+    let ipc_server = IpcPipeServer::start(message_hwnd, WM_APP_IPC_REQUEST, ipc_tx).ok();
+
+    let snapshot = worker.snapshot();
+    let gfx = GraphicsDevice::new().ok();
+    let start_instant = Instant::now();
+
+    let mut state = AppState {
+        options,
+        windows_version,
+        windows_build,
+        message_hwnd,
+        wm_taskbar_created,
+        config_store,
+        snapshot,
+        theme: read_taskbar_theme(),
+        accent: read_windows_accent(),
+        reduced_motion: is_reduced_motion(),
+        animation: BarAnimation::new(),
+        start_instant,
+        last_scroll_at: None,
+        gfx,
+        hosts: HashMap::new(),
+        worker,
+        _config_watcher: config_watcher,
+        ipc_server,
+        ipc_rx,
+        tray_icon_active: false,
+    };
+
+    state.sync_animation_targets();
+    state.reconcile_taskbars();
+    state.sync_tray_icon();
+    state.render_all_hosts();
+
+    APP_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(state);
+    });
+
+    // Event loop: blocks in GetMessageW when idle (0% CPU); switches to DwmFlush frames only while animating.
+    let mut msg = MSG::default();
+    loop {
+        let animating = with_app(|app| app.animation.is_animating()).unwrap_or(false);
+        if animating {
+            let mut quit = false;
+            unsafe {
+                while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                        quit = true;
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if quit {
+                break;
+            }
+            unsafe {
+                let _ = DwmFlush();
+            }
+            with_app(|app| {
+                let now_ms = app.now_ms();
+                app.animation.advance(now_ms);
+                app.relayout_and_render_all();
+            });
+        } else {
+            let ret = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
+            if ret.0 <= 0 {
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    // Tear down cleanly before returning.
+    APP_STATE.with(|cell| {
+        if let Some(mut app) = cell.borrow_mut().take() {
+            app.remove_tray_icon();
+            app.destroy_all_hosts();
+            let _ = unsafe { DestroyWindow(app.message_hwnd) };
+        }
+    });
+
+    Ok(())
+}
+
+impl AppState {
+    fn now_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
+    }
+
+    fn sync_animation_targets(&mut self) {
+        let targets = build_animation_targets(&self.snapshot, self.config_store.config());
+        let now_ms = self.now_ms();
+        self.animation
+            .sync_targets(&targets, now_ms, self.reduced_motion);
+    }
+
+    fn destroy_all_hosts(&mut self) {
+        let old: Vec<HostWindow> = self.hosts.drain().map(|(_, v)| v).collect();
+        for mut host in old {
+            host.surface = None;
+            unsafe {
+                let _ = DestroyWindow(host.host_hwnd);
+            }
+        }
+    }
+
+    fn reconcile_taskbars(&mut self) {
+        let discovered = discover_taskbars();
+        let cfg = self.config_store.config().clone();
+
+        let mut keep_taskbars = HashMap::<isize, TaskbarInfo>::new();
+        for tb in discovered {
+            let resolved = cfg.resolve_for_monitor(tb.monitor_index, Some(&tb.device_name));
+            if resolved.enabled {
+                keep_taskbars.insert(tb.taskbar_hwnd.0 as isize, tb);
+            }
+        }
+
+        // Destroy hosts whose taskbar vanished or became disabled.
+        let to_remove: Vec<isize> = self
+            .hosts
+            .iter()
+            .filter(|(_, h)| !keep_taskbars.contains_key(&(h.taskbar.taskbar_hwnd.0 as isize)))
+            .map(|(k, _)| *k)
+            .collect();
+        for host_key in to_remove {
+            if let Some(mut host) = self.hosts.remove(&host_key) {
+                host.surface = None;
+                unsafe {
+                    let _ = DestroyWindow(host.host_hwnd);
+                }
+            }
+        }
+
+        // Update existing hosts and create missing ones.
+        let existing_taskbar_map: HashMap<isize, isize> = self
+            .hosts
+            .iter()
+            .map(|(host_key, h)| (h.taskbar.taskbar_hwnd.0 as isize, *host_key))
+            .collect();
+
+        for (tb_key, tb) in keep_taskbars {
+            if let Some(&host_key) = existing_taskbar_map.get(&tb_key) {
+                if let Some(host) = self.hosts.get_mut(&host_key) {
+                    host.taskbar = tb;
+                }
+            } else {
+                self.create_host_for_taskbar(tb);
+            }
+        }
+
+        self.relayout_and_render_all();
+    }
+
+    fn create_host_for_taskbar(&mut self, taskbar: TaskbarInfo) {
+        let hinstance = match unsafe { GetModuleHandleW(None) } {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+
+        let layout = self.compute_host_layout(&taskbar);
+        let (strip_w_px, _) = layout.pixel_size(taskbar.dpi);
+        let resolved = self
+            .config_store
+            .config()
+            .resolve_for_monitor(taskbar.monitor_index, Some(&taskbar.device_name));
+        let placement = compute_host_placement(&taskbar, resolved, strip_w_px);
+
+        let host_hwnd = match unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                HOST_CLASS_NAME,
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                placement.x,
+                placement.y,
+                placement.width,
+                placement.height,
+                taskbar.taskbar_hwnd,
+                None,
+                hinstance,
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+
+        unsafe {
+            let _ = SetWindowPos(
+                host_hwnd,
+                HWND_TOP,
+                placement.x,
+                placement.y,
+                placement.width,
+                placement.height,
+                SWP_NOACTIVATE,
+            );
+        }
+
+        let dpi_raw = unsafe { GetDpiForWindow(host_hwnd) };
+        let dpi = if dpi_raw == 0 { taskbar.dpi } else { dpi_raw };
+        let surface = self.gfx.as_ref().and_then(|g| {
+            g.create_surface(host_hwnd, placement.width as u32, placement.height as u32, dpi)
+                .ok()
+        });
+
+        self.hosts.insert(
+            host_hwnd.0 as isize,
+            HostWindow {
+                host_hwnd,
+                taskbar,
+                surface,
+                layout,
+                rect: [placement.x, placement.y, placement.width, placement.height],
+                hovered_index: None,
+                tracking_leave: false,
+            },
+        );
+    }
+
+    fn compute_host_layout(&mut self, taskbar: &TaskbarInfo) -> BarLayout {
+        let height_dip = px_to_dip(taskbar.client_height_px as f32, taskbar.dpi);
+        let cfg = self.config_store.config();
+        let font_family = cfg.font.family_name().to_owned();
+
+        if cfg.style == BarStyle::Dots {
+            let opts = LayoutOptions {
+                bar_height_dip: height_dip,
+                animation: Some(&self.animation),
+                measure_text_dip: None,
+            };
+            return compute_layout(&self.snapshot, cfg, &opts);
+        }
+
+        let gfx_opt = self.gfx.as_mut();
+        let gfx_cell = RefCell::new(gfx_opt);
+        let measure = |text: &str| -> f32 {
+            if let Some(gfx) = gfx_cell.borrow_mut().as_mut() {
+                gfx.measure_text_dip(text, &font_family, false)
+            } else {
+                vdesk_core::layout::estimate_text_width_dip(text)
+            }
+        };
+        let opts = LayoutOptions {
+            bar_height_dip: height_dip,
+            animation: Some(&self.animation),
+            measure_text_dip: Some(&measure),
+        };
+        compute_layout(&self.snapshot, cfg, &opts)
+    }
+
+    fn relayout_and_render_all(&mut self) {
+        let host_keys: Vec<isize> = self.hosts.keys().copied().collect();
+        let mut device_lost = false;
+
+        for key in host_keys {
+            let Some(taskbar) = self.hosts.get(&key).map(|h| h.taskbar.clone()) else {
+                continue;
+            };
+            let layout = self.compute_host_layout(&taskbar);
+            let (strip_w_px, _) = layout.pixel_size(taskbar.dpi);
+            let resolved = self
+                .config_store
+                .config()
+                .resolve_for_monitor(taskbar.monitor_index, Some(&taskbar.device_name));
+            let placement = compute_host_placement(&taskbar, resolved, strip_w_px);
+            let new_rect = [placement.x, placement.y, placement.width, placement.height];
+
+            if let Some(host) = self.hosts.get_mut(&key) {
+                host.layout = layout;
+                if host.rect != new_rect {
+                    host.rect = new_rect;
+                    unsafe {
+                        let _ = SetWindowPos(
+                            host.host_hwnd,
+                            HWND_TOP,
+                            placement.x,
+                            placement.y,
+                            placement.width,
+                            placement.height,
+                            SWP_NOACTIVATE,
+                        );
+                    }
+                    if let Some(surface) = host.surface.as_mut() {
+                        match surface.resize(
+                            placement.width as u32,
+                            placement.height as u32,
+                            host.taskbar.dpi,
+                        ) {
+                            Ok(RenderOutcome::DeviceLost) => device_lost = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if device_lost {
+            self.recover_graphics_device();
+        }
+        self.render_all_hosts();
+    }
+
+    fn render_all_hosts(&mut self) {
+        let cfg = self.config_store.config();
+        let style = cfg.style;
+        let palette = resolve_palette(self.theme, cfg.active_color, self.accent);
+        let font_family = cfg.font.family_name().to_owned();
+
+        let mut device_lost = false;
+        if let Some(gfx) = self.gfx.as_mut() {
+            for host in self.hosts.values_mut() {
+                if host.surface.is_none() {
+                    host.surface = gfx
+                        .create_surface(
+                            host.host_hwnd,
+                            host.rect[2].max(1) as u32,
+                            host.rect[3].max(1) as u32,
+                            host.taskbar.dpi,
+                        )
+                        .ok();
+                }
+                if let Some(surface) = host.surface.as_mut() {
+                    match surface.render(
+                        gfx,
+                        &host.layout,
+                        style,
+                        palette,
+                        host.hovered_index,
+                        &font_family,
+                    ) {
+                        Ok(RenderOutcome::DeviceLost) => {
+                            device_lost = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if device_lost {
+            self.recover_graphics_device();
+            self.render_all_hosts();
+        }
+    }
+
+    fn render_single_host(&mut self, host_key: isize) {
+        let cfg = self.config_store.config();
+        let style = cfg.style;
+        let palette = resolve_palette(self.theme, cfg.active_color, self.accent);
+        let font_family = cfg.font.family_name().to_owned();
+
+        let mut device_lost = false;
+        if let (Some(gfx), Some(host)) = (self.gfx.as_mut(), self.hosts.get_mut(&host_key)) {
+            if let Some(surface) = host.surface.as_mut() {
+                if let Ok(RenderOutcome::DeviceLost) = surface.render(
+                    gfx,
+                    &host.layout,
+                    style,
+                    palette,
+                    host.hovered_index,
+                    &font_family,
+                ) {
+                    device_lost = true;
+                }
+            }
+        }
+        if device_lost {
+            self.recover_graphics_device();
+            self.render_all_hosts();
+        }
+    }
+
+    fn recover_graphics_device(&mut self) {
+        for host in self.hosts.values_mut() {
+            host.surface = None;
+        }
+        self.gfx = GraphicsDevice::new().ok();
+        if let Some(gfx) = self.gfx.as_ref() {
+            for host in self.hosts.values_mut() {
+                host.surface = gfx
+                    .create_surface(
+                        host.host_hwnd,
+                        host.rect[2].max(1) as u32,
+                        host.rect[3].max(1) as u32,
+                        host.taskbar.dpi,
+                    )
+                    .ok();
+            }
+        }
+    }
+
+    fn reload_config(&mut self) {
+        let _ = self.config_store.reload();
+        let cfg = self.config_store.config();
+        let _ = sync_launch_at_login(cfg.launch_at_login);
+        self.worker
+            .send(WorkerCommand::UpdateFallbackKeystroke(cfg.fallback_keystroke_switch));
+        self.sync_tray_icon();
+        self.sync_animation_targets();
+        self.reconcile_taskbars();
+    }
+
+    fn on_state_updated(&mut self) {
+        self.snapshot = self.worker.snapshot();
+        self.sync_animation_targets();
+        self.relayout_and_render_all();
+    }
+
+    fn on_taskbar_created(&mut self) {
+        self.destroy_all_hosts();
+        self.tray_icon_active = false;
+        self.reconcile_taskbars();
+        self.sync_tray_icon();
+        self.worker.send(WorkerCommand::ReconnectCom);
+    }
+
+    fn on_theme_changed(&mut self) {
+        self.theme = read_taskbar_theme();
+        self.accent = read_windows_accent();
+        self.reduced_motion = is_reduced_motion();
+        self.render_all_hosts();
+    }
+
+    fn build_doctor_report(&self) -> DoctorReport {
+        let mut taskbars: Vec<TaskbarHostDiagnostics> = self
+            .hosts
+            .values()
+            .map(|h| TaskbarHostDiagnostics {
+                hwnd: format_hwnd(h.host_hwnd),
+                taskbar_hwnd: format_hwnd(h.taskbar.taskbar_hwnd),
+                monitor_index: h.taskbar.monitor_index,
+                device_name: h.taskbar.device_name.clone(),
+                dpi: h.taskbar.dpi,
+                rect: h.rect,
+                is_primary: h.taskbar.is_primary,
+            })
+            .collect();
+        taskbars.sort_by_key(|t| t.monitor_index);
+
+        DoctorReport {
+            app_version: self.options.app_version.clone(),
+            windows_version: self.windows_version.clone(),
+            windows_build: self.windows_build.clone(),
+            backend_mode: self.snapshot.backend_mode,
+            can_switch: self.snapshot.can_switch,
+            force_fallback: self.options.force_fallback,
+            desktop_count: self.snapshot.desktops.len(),
+            active_desktop_index: self.snapshot.active_desktop().map(|d| d.index),
+            last_com_error: self.snapshot.last_error.clone(),
+            config_path: self.config_store.path().display().to_string(),
+            config_exists: self.config_store.exists(),
+            config_error: self.config_store.last_error().map(str::to_owned),
+            config_warnings: self.config_store.warnings().to_vec(),
+            pipe_name: PIPE_NAME.to_owned(),
+            pipe_running: self.ipc_server.is_some(),
+            taskbars,
+        }
+    }
+
+    fn drain_ipc_requests(&mut self) {
+        let mut pending = Vec::new();
+        while let Ok(req) = self.ipc_rx.try_recv() {
+            pending.push(req);
+        }
+
+        for item in pending {
+            let response = match item.request {
+                IpcRequest::Status => IpcResponse::Status {
+                    snapshot: self.snapshot.clone(),
+                },
+                IpcRequest::Switch { index } => {
+                    if index == 0 || index > self.snapshot.desktops.len() {
+                        IpcResponse::Error {
+                            message: format!(
+                                "desktop index {index} out of range (1..={})",
+                                self.snapshot.desktops.len()
+                            ),
+                        }
+                    } else if !self.snapshot.can_switch {
+                        IpcResponse::Error {
+                            message: "desktop switching is disabled in current fallback mode (set fallbackKeystrokeSwitch: true to enable)".to_owned(),
+                        }
+                    } else {
+                        self.worker.send(WorkerCommand::SwitchToIndex(index));
+                        IpcResponse::Ok {
+                            message: Some(format!("switching to desktop {index}")),
+                        }
+                    }
+                }
+                IpcRequest::Refresh => {
+                    self.reconcile_taskbars();
+                    self.worker.send(WorkerCommand::Refresh);
+                    IpcResponse::Ok {
+                        message: Some("refreshed".to_owned()),
+                    }
+                }
+                IpcRequest::ReloadConfig => {
+                    self.reload_config();
+                    if let Some(err) = self.config_store.last_error() {
+                        IpcResponse::Error {
+                            message: format!("config parse failed (kept previous): {err}"),
+                        }
+                    } else {
+                        IpcResponse::Ok {
+                            message: Some("config reloaded".to_owned()),
+                        }
+                    }
+                }
+                IpcRequest::Doctor => IpcResponse::Doctor {
+                    report: self.build_doctor_report(),
+                },
+            };
+            let _ = item.reply_tx.send(response);
+        }
+    }
+
+    fn show_context_menu(&mut self) {
+        let status_line = match self.config_store.last_error() {
+            Some(_) => format!("{} — Config Error", self.snapshot.status_summary()),
+            None => self.snapshot.status_summary(),
+        };
+        let status_wide = crate::sys::to_wide_null(&status_line);
+        let launch_checked = if self.config_store.config().launch_at_login {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+
+        let selected = unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_wide.as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG as usize, w!("Open Config"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD_CONFIG as usize, w!("Reload Config"));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_REFRESH_DESKTOPS as usize,
+                w!("Refresh Desktops"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | launch_checked,
+                CMD_TOGGLE_LOGIN as usize,
+                w!("Launch at Login"),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_COPY_DIAGNOSTICS as usize,
+                w!("Copy Diagnostics"),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit"));
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.message_hwnd);
+            let cmd = TrackPopupMenuEx(
+                menu,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN)
+                    .0,
+                pt.x,
+                pt.y,
+                self.message_hwnd,
+                None,
+            );
+            let _ = PostMessageW(self.message_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            cmd.0 as u32
+        };
+
+        match selected {
+            CMD_OPEN_CONFIG => {
+                let _ = self.config_store.ensure_default_file();
+                let _ = open_file_in_shell(self.config_store.path());
+            }
+            CMD_RELOAD_CONFIG => self.reload_config(),
+            CMD_REFRESH_DESKTOPS => {
+                self.reconcile_taskbars();
+                self.worker.send(WorkerCommand::Refresh);
+            }
+            CMD_TOGGLE_LOGIN => {
+                let next = !self.config_store.config().launch_at_login;
+                if sync_launch_at_login(next).is_ok() {
+                    let _ = self.config_store.set_launch_at_login(next);
+                }
+            }
+            CMD_COPY_DIAGNOSTICS => {
+                let report = self.build_doctor_report().format_human();
+                let _ = copy_text_to_clipboard(self.message_hwnd, &report);
+            }
+            CMD_QUIT => unsafe {
+                PostQuitMessage(0);
+            },
+            _ => {}
+        }
+    }
+
+    fn sync_tray_icon(&mut self) {
+        let want = self.config_store.config().show_tray_icon;
+        if want && !self.tray_icon_active {
+            self.add_tray_icon();
+        } else if !want && self.tray_icon_active {
+            self.remove_tray_icon();
+        }
+    }
+
+    fn add_tray_icon(&mut self) {
+        unsafe {
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.message_hwnd,
+                uID: TRAY_ICON_ID,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: WM_APP_TRAY_ICON,
+                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                ..Default::default()
+            };
+            let tip: Vec<u16> = "vdesk-bar".encode_utf16().collect();
+            let n = tip.len().min(nid.szTip.len() - 1);
+            nid.szTip[..n].copy_from_slice(&tip[..n]);
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                self.tray_icon_active = true;
+            }
+        }
+    }
+
+    fn remove_tray_icon(&mut self) {
+        if !self.tray_icon_active {
+            return;
+        }
+        unsafe {
+            let nid = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.message_hwnd,
+                uID: TRAY_ICON_ID,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        self.tray_icon_active = false;
+    }
+}
+
+fn register_window_classes(hinstance: windows::Win32::Foundation::HINSTANCE) -> Result<(), String> {
+    unsafe {
+        let msg_cls = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(message_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: MSG_CLASS_NAME,
+            ..Default::default()
+        };
+        if RegisterClassExW(&msg_cls) == 0 {
+            return Err("RegisterClassExW(message) failed".to_owned());
+        }
+
+        let host_cls = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(host_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: HOST_CLASS_NAME,
+            ..Default::default()
+        };
+        if RegisterClassExW(&host_cls) == 0 {
+            return Err("RegisterClassExW(host) failed".to_owned());
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn message_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let handled = with_app(|app| {
+        if msg == app.wm_taskbar_created && app.wm_taskbar_created != 0 {
+            app.on_taskbar_created();
+            return true;
+        }
+        match msg {
+            WM_APP_STATE_UPDATED => {
+                app.on_state_updated();
+                true
+            }
+            WM_APP_CONFIG_CHANGED => {
+                app.reload_config();
+                true
+            }
+            WM_APP_IPC_REQUEST => {
+                app.drain_ipc_requests();
+                true
+            }
+            WM_APP_TRAY_ICON => {
+                let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+                if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_LBUTTONUP {
+                    app.show_context_menu();
+                }
+                true
+            }
+            WM_DISPLAYCHANGE => {
+                app.reconcile_taskbars();
+                true
+            }
+            WM_POWERBROADCAST => {
+                if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                    app.reconcile_taskbars();
+                    app.worker.send(WorkerCommand::Refresh);
+                }
+                true
+            }
+            WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                app.on_theme_changed();
+                true
+            }
+            _ => false,
+        }
+    })
+    .unwrap_or(false);
+
+    if handled {
+        LRESULT(0)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_POINTERACTIVATE => return LRESULT(PA_NOACTIVATE as isize),
+        WM_CONTEXTMENU => return LRESULT(0),
+        _ => {}
+    }
+
+    let host_key = hwnd.0 as isize;
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            with_app(|app| app.render_single_host(host_key));
+            let _ = ValidateRect(hwnd, None);
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_app(|app| {
+                let mut changed = false;
+                if let Some(host) = app.hosts.get_mut(&host_key) {
+                    if !host.tracking_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut tme).is_ok() {
+                            host.tracking_leave = true;
+                        }
+                    }
+                    let next_hover = host.layout.hit_test_px(x, y, host.taskbar.dpi);
+                    if host.hovered_index != next_hover {
+                        host.hovered_index = next_hover;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    app.render_single_host(host_key);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                let mut changed = false;
+                if let Some(host) = app.hosts.get_mut(&host_key) {
+                    host.tracking_leave = false;
+                    if host.hovered_index.take().is_some() {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    app.render_single_host(host_key);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_app(|app| {
+                let target = app
+                    .hosts
+                    .get(&host_key)
+                    .and_then(|h| h.layout.hit_test_px(x, y, h.taskbar.dpi));
+                if let Some(index) = target {
+                    let already_active = app
+                        .snapshot
+                        .active_desktop()
+                        .map(|d| d.index == index)
+                        .unwrap_or(false);
+                    if !already_active {
+                        app.worker.send(WorkerCommand::SwitchToIndex(index));
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            with_app(|app| app.show_context_menu());
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            with_app(|app| {
+                if !app.config_store.config().scroll_to_switch || delta == 0 {
+                    return;
+                }
+                let now = Instant::now();
+                if let Some(prev) = app.last_scroll_at {
+                    if now.duration_since(prev) < Duration::from_millis(SCROLL_DEBOUNCE_MS) {
+                        return;
+                    }
+                }
+                app.last_scroll_at = Some(now);
+                let step = if delta > 0 { -1 } else { 1 };
+                app.worker.send(WorkerCommand::StepRelative(step));
+            });
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            with_app(|app| {
+                if let Some(host) = app.hosts.get_mut(&host_key) {
+                    if new_dpi >= 96 {
+                        host.taskbar.dpi = new_dpi;
+                    }
+                }
+                app.reconcile_taskbars();
+            });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
