@@ -4,7 +4,6 @@ members = [
     "crates/vdesk-core",
     "crates/vdesk-win",
     "crates/vdesk-bar",
-    "crates/vdesk-barctl",
 ]
 
 [workspace.package]

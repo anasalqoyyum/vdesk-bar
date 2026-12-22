@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Verify tag matches package version
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $pkg = $meta.packages | Where-Object { $_.name -eq "vdesk-bar" }
+          $expected = "v$($pkg.version)"
+          if ($env:GITHUB_REF_NAME -ne $expected) {
+            throw "Tag '$($env:GITHUB_REF_NAME)' does not match Cargo.toml version '$expected'"
+          }
+
+      - name: Test workspace
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        shell: pwsh
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p vdesk-bar
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $target = "x86_64-pc-windows-msvc"
+          $archive = "vdesk-bar-$tag-$target.zip"
+          $checksum = "$archive.sha256"
+
+          New-Item -ItemType Directory -Force dist/stage | Out-Null
+          Copy-Item "target/$target/release/vdesk-bar.exe" dist/stage/
+          Copy-Item "target/$target/release/vdesk-barctl.exe" dist/stage/
+          Copy-Item LICENSE, README.md dist/stage/
+
+          Compress-Archive -Path dist/stage/* -DestinationPath "dist/$archive" -Force
+          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Set-Content -Encoding ascii "dist/$checksum"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $target = "x86_64-pc-windows-msvc"
+          $archive = "vdesk-bar-$tag-$target.zip"
+          $checksum = "$archive.sha256"
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --generate-notes --title $tag "dist/$archive" "dist/$checksum"
+          } else {
+            gh release upload $tag --clobber "dist/$archive" "dist/$checksum"
+          }
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }

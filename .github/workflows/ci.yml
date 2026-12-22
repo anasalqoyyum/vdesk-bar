@@ -11,12 +11,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p vdesk-core
+      - run: cargo test -p vdesk-core --locked
 
   windows-build-and-test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
-      - run: cargo build --release --workspace
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --workspace --locked

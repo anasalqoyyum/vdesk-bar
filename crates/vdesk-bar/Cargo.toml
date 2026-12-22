@@ -3,7 +3,24 @@ name = "vdesk-bar"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+authors.workspace = true
+default-run = "vdesk-bar"
+
+[[bin]]
+name = "vdesk-bar"
+path = "src/main.rs"
+
+[[bin]]
+name = "vdesk-barctl"
+path = "src/bin/vdesk-barctl.rs"
 
 [dependencies]
+serde_json.workspace = true
 vdesk-core = { path = "../vdesk-core" }
 vdesk-win = { path = "../vdesk-win" }
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "zip"

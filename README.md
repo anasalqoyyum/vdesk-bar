@@ -22,21 +22,44 @@ Native Windows 11 taskbar virtual desktop indicator and mouse switcher written i
 - Hot-reloaded JSON configuration at `%USERPROFILE%\.config\vdesk-bar\config.json` with no Settings GUI.
 - Companion CLI (`vdesk-barctl`) communicating over a user-scoped named pipe (`\\.\pipe\vdesk-bar`).
 
-## Build and install
+## Install
+
+### Prebuilt binaries
+
+Download `vdesk-bar-v0.1.0-x86_64-pc-windows-msvc.zip` from the [GitHub Releases](https://github.com/anasalqoyyum/vdesk-bar/releases) page and extract `vdesk-bar.exe` and `vdesk-barctl.exe` to a directory on your `PATH`.
+
+If you use [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), install both prebuilt binaries with one command:
+
+```powershell
+cargo binstall --git https://github.com/anasalqoyyum/vdesk-bar vdesk-bar
+```
+
+### Build from source with Cargo
 
 Requires Rust 1.85+ and the `x86_64-pc-windows-msvc` toolchain on Windows 11.
 
-Install both binaries onto your `PATH` (`%USERPROFILE%\.cargo\bin`):
+Install both `vdesk-bar` and `vdesk-barctl` onto your `PATH` (`%USERPROFILE%\.cargo\bin`) from the `v0.1.0` release tag:
 
 ```powershell
-cargo install --path crates/vdesk-bar
-cargo install --path crates/vdesk-barctl
+cargo install --git https://github.com/anasalqoyyum/vdesk-bar --tag v0.1.0 --locked
+```
+
+Or install directly from the latest commit on `master`:
+
+```powershell
+cargo install --git https://github.com/anasalqoyyum/vdesk-bar --locked
+```
+
+From a local checkout:
+
+```powershell
+cargo install --path crates/vdesk-bar --locked
 ```
 
 Or build without installing:
 
 ```powershell
-cargo build --release
+cargo build --release --locked
 ```
 
 Binaries are written to `target\release\vdesk-bar.exe` and `target\release\vdesk-barctl.exe`.
@@ -110,7 +133,6 @@ Example with per-monitor overrides (run `vdesk-barctl doctor` to list your monit
 
 - `crates/vdesk-core`: Platform-agnostic state models, config loading, layout math, animation, and IPC protocol.
 - `crates/vdesk-win`: Win32 taskbar host, Direct2D/DirectComposition renderer, virtual desktop worker, config watcher, and named pipe transport.
-- `crates/vdesk-bar`: GUI binary (`windows` subsystem) with single-instance mutex and IPC server.
-- `crates/vdesk-barctl`: CLI client binary.
+- `crates/vdesk-bar`: GUI binary (`vdesk-bar`, `windows` subsystem) and companion CLI binary (`vdesk-barctl`).
 - `docs/configuration.md`: Full configuration reference.
 - `docs/vdesk-bar-v1-spec.md`: Full v1 specification.
