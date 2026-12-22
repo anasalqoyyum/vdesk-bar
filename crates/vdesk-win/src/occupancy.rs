@@ -35,6 +35,12 @@ pub struct OccupancyScanner {
     self_pid: u32,
 }
 
+impl Default for OccupancyScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OccupancyScanner {
     pub fn new() -> Self {
         let vdm = unsafe {
@@ -88,12 +94,11 @@ impl OccupancyScanner {
                 _ => continue,
             };
 
-            if use_winvd_pin_check {
-                if winvd::is_pinned_window(hwnd).unwrap_or(false)
-                    || winvd::is_pinned_app(hwnd).unwrap_or(false)
-                {
-                    continue;
-                }
+            if use_winvd_pin_check
+                && (winvd::is_pinned_window(hwnd).unwrap_or(false)
+                    || winvd::is_pinned_app(hwnd).unwrap_or(false))
+            {
+                continue;
             }
 
             let desktop_bytes = guid_to_bytes(&guid);

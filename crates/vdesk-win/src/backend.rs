@@ -516,9 +516,7 @@ fn worker_thread_main(
         last_published: initial,
     };
 
-    if force_fallback {
-        state.activate_registry_fallback();
-    } else if !state.try_connect_com() {
+    if force_fallback || !state.try_connect_com() {
         state.activate_registry_fallback();
     }
     state.refresh_snapshot();

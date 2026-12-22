@@ -54,6 +54,7 @@ const HOST_CLASS_NAME: PCWSTR = w!("VdeskBarHostWindow");
 const SINGLE_INSTANCE_MUTEX: PCWSTR = w!(r"Local\vdesk-bar-single-instance");
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DPICHANGED_AFTERPARENT: u32 = 0x02E3;
 const WM_APP_STATE_UPDATED: u32 = WM_APP + 1;
 const WM_APP_CONFIG_CHANGED: u32 = WM_APP + 2;
 const WM_APP_IPC_REQUEST: u32 = WM_APP + 3;
@@ -475,13 +476,12 @@ impl AppState {
                         );
                     }
                     if let Some(surface) = host.surface.as_mut() {
-                        match surface.resize(
+                        if let Ok(RenderOutcome::DeviceLost) = surface.resize(
                             placement.width as u32,
                             placement.height as u32,
                             host.taskbar.dpi,
                         ) {
-                            Ok(RenderOutcome::DeviceLost) => device_lost = true,
-                            _ => {}
+                            device_lost = true;
                         }
                     }
                 }
@@ -514,7 +514,7 @@ impl AppState {
                         .ok();
                 }
                 if let Some(surface) = host.surface.as_mut() {
-                    match surface.render(
+                    if let Ok(RenderOutcome::DeviceLost) = surface.render(
                         gfx,
                         &host.layout,
                         style,
@@ -522,11 +522,8 @@ impl AppState {
                         host.hovered_index,
                         &font_family,
                     ) {
-                        Ok(RenderOutcome::DeviceLost) => {
-                            device_lost = true;
-                            break;
-                        }
-                        _ => {}
+                        device_lost = true;
+                        break;
                     }
                 }
             }
@@ -535,6 +532,10 @@ impl AppState {
         if device_lost {
             self.recover_graphics_device();
             self.render_all_hosts();
+        } else if !self.animation.is_animating() {
+            if let Some(gfx) = self.gfx.as_ref() {
+                gfx.trim();
+            }
         }
     }
 
@@ -562,6 +563,10 @@ impl AppState {
         if device_lost {
             self.recover_graphics_device();
             self.render_all_hosts();
+        } else if !self.animation.is_animating() {
+            if let Some(gfx) = self.gfx.as_ref() {
+                gfx.trim();
+            }
         }
     }
 
@@ -1036,6 +1041,18 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            with_app(|app| {
+                if let Some(host) = app.hosts.get_mut(&host_key) {
+                    if new_dpi >= 96 {
+                        host.taskbar.dpi = new_dpi;
+                    }
+                }
+                app.reconcile_taskbars();
+            });
+            return LRESULT(0);
+        }
+        WM_DPICHANGED_AFTERPARENT => {
+            let new_dpi = GetDpiForWindow(hwnd);
             with_app(|app| {
                 if let Some(host) = app.hosts.get_mut(&host_key) {
                     if new_dpi >= 96 {

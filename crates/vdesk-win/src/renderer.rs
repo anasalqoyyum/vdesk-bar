@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 
 const D2DERR_RECREATE_TARGET: i32 = 0x8899000Cu32 as i32;
@@ -50,6 +50,7 @@ pub enum RenderOutcome {
 
 pub struct GraphicsDevice {
     d3d_device: ID3D11Device,
+    dxgi_device3: Option<IDXGIDevice3>,
     dxgi_factory: IDXGIFactory2,
     d2d_device: ID2D1Device,
     dcomp_device: IDCompositionDevice,
@@ -69,9 +70,11 @@ impl GraphicsDevice {
 
             let mut d3d_device: Option<ID3D11Device> = None;
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            let hw = D3D11CreateDevice(
+            // Use WARP first to avoid loading large GPU vendor driver DLLs and game overlay hooks
+            // into this tiny taskbar indicator; DirectComposition still composites on the GPU.
+            let warp = D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                D3D_DRIVER_TYPE_WARP,
                 None,
                 flags,
                 Some(&feature_levels),
@@ -80,10 +83,10 @@ impl GraphicsDevice {
                 None,
                 None,
             );
-            if hw.is_err() {
+            if warp.is_err() {
                 D3D11CreateDevice(
                     None,
-                    D3D_DRIVER_TYPE_WARP,
+                    D3D_DRIVER_TYPE_HARDWARE,
                     None,
                     flags,
                     Some(&feature_levels),
@@ -92,13 +95,14 @@ impl GraphicsDevice {
                     None,
                     None,
                 )
-                .map_err(|e| format!("D3D11CreateDevice(WARP) failed: {e}"))?;
+                .map_err(|e| format!("D3D11CreateDevice(HARDWARE) failed: {e}"))?;
             }
             let d3d_device = d3d_device.ok_or_else(|| "D3D11CreateDevice returned None".to_owned())?;
 
             let dxgi_device: IDXGIDevice = d3d_device
                 .cast()
                 .map_err(|e| format!("cast IDXGIDevice failed: {e}"))?;
+            let dxgi_device3: Option<IDXGIDevice3> = d3d_device.cast().ok();
             let adapter = dxgi_device
                 .GetAdapter()
                 .map_err(|e| format!("GetAdapter failed: {e}"))?;
@@ -121,12 +125,21 @@ impl GraphicsDevice {
 
             Ok(Self {
                 d3d_device,
+                dxgi_device3,
                 dxgi_factory,
                 d2d_device,
                 dcomp_device,
                 dwrite_factory,
                 format_cache: HashMap::new(),
             })
+        }
+    }
+
+    pub fn trim(&self) {
+        if let Some(dev3) = &self.dxgi_device3 {
+            unsafe {
+                dev3.Trim();
+            }
         }
     }
 

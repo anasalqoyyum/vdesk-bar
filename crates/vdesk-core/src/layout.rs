@@ -220,7 +220,7 @@ where
     let mut lo = 0usize;
     let mut hi = chars.len();
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         let mut candidate: String = chars[..mid].iter().collect();
         candidate.push('\u{2026}');
         if measure(&candidate) <= max_width_dip {
@@ -497,17 +497,21 @@ mod tests {
     fn numbers_and_names_styles_and_truncation() {
         let snap = sample_snapshot();
 
-        let mut num_cfg = Config::default();
-        num_cfg.style = BarStyle::Numbers;
+        let num_cfg = Config {
+            style: BarStyle::Numbers,
+            ..Default::default()
+        };
         let num_layout = compute_layout(&snap, &num_cfg, &LayoutOptions::new(48.0));
         assert_eq!(num_layout.items[0].label, "1");
         assert!(!num_layout.items[0].show_occupied_subdot);
         assert!(num_layout.items[1].show_occupied_subdot);
         assert!(!num_layout.items[2].show_occupied_subdot);
 
-        let mut name_cfg = Config::default();
-        name_cfg.style = BarStyle::Names;
-        name_cfg.spacing = Spacing::Relaxed;
+        let name_cfg = Config {
+            style: BarStyle::Names,
+            spacing: Spacing::Relaxed,
+            ..Default::default()
+        };
         let name_layout = compute_layout(&snap, &name_cfg, &LayoutOptions::new(48.0));
         assert_eq!(name_layout.items[0].label, "Work");
         assert!(name_layout.items[1].label.ends_with('\u{2026}'));
@@ -519,8 +523,10 @@ mod tests {
     fn hit_rects_never_overlap_across_spacings() {
         let snap = sample_snapshot();
         for spacing in [Spacing::Compact, Spacing::Regular, Spacing::Relaxed] {
-            let mut cfg = Config::default();
-            cfg.spacing = spacing;
+            let cfg = Config {
+                spacing,
+                ..Default::default()
+            };
             let layout = compute_layout(&snap, &cfg, &LayoutOptions::new(48.0));
             for pair in layout.items.windows(2) {
                 assert!(

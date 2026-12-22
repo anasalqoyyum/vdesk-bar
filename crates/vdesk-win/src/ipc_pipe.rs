@@ -265,8 +265,10 @@ fn pipe_server_loop(
 
 fn wait_for_client(pipe: HANDLE, connect_event: HANDLE, stop_event: HANDLE) -> bool {
     unsafe {
-        let mut overlapped = OVERLAPPED::default();
-        overlapped.hEvent = connect_event;
+        let mut overlapped = OVERLAPPED {
+            hEvent: connect_event,
+            ..Default::default()
+        };
 
         match ConnectNamedPipe(pipe, Some(&mut overlapped)) {
             Ok(()) => true,
@@ -298,8 +300,10 @@ fn read_pipe_line(pipe: HANDLE) -> Option<String> {
 
     loop {
         unsafe {
-            let mut overlapped = OVERLAPPED::default();
-            overlapped.hEvent = io_event;
+            let mut overlapped = OVERLAPPED {
+                hEvent: io_event,
+                ..Default::default()
+            };
             let mut read = 0u32;
             let res = ReadFile(pipe, Some(&mut chunk), Some(&mut read), Some(&mut overlapped));
             let bytes_read = match res {
@@ -343,8 +347,10 @@ fn write_all_overlapped(pipe: HANDLE, mut data: &[u8]) -> Result<(), String> {
 
     while !data.is_empty() {
         unsafe {
-            let mut overlapped = OVERLAPPED::default();
-            overlapped.hEvent = io_event;
+            let mut overlapped = OVERLAPPED {
+                hEvent: io_event,
+                ..Default::default()
+            };
             let mut written = 0u32;
             let res = WriteFile(pipe, Some(data), Some(&mut written), Some(&mut overlapped));
             let n = match res {

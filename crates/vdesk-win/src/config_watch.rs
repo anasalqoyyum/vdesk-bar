@@ -137,8 +137,10 @@ fn watch_loop(
             unsafe {
                 let _ = ResetEvent(io_event);
             }
-            let mut overlapped = OVERLAPPED::default();
-            overlapped.hEvent = io_event;
+            let mut overlapped = OVERLAPPED {
+                hEvent: io_event,
+                ..Default::default()
+            };
 
             let filter = FILE_NOTIFY_CHANGE_FILE_NAME
                 | FILE_NOTIFY_CHANGE_LAST_WRITE
