@@ -21,6 +21,8 @@ If the file does not exist, `vdesk-bar` runs with defaults and does not create a
 
 | Key | Type | Default | Accepted values | Notes |
 | :--- | :--- | :--- | :--- | :--- |
+| `workspaceProvider` | string | `"native"` | `"native"`, `"astur"` | Select Windows virtual desktops or Astur workspaces. |
+| `astur` | object | `{"endpoint":"ws://127.0.0.1:6123"}` | A loopback IP address and port using `ws://` | The port must match Astur's `yasb_port`. |
 | `style` | string | `"dots"` | `"dots"`, `"numbers"`, `"names"` | Visual indicator style on the taskbar. |
 | `activeColor` | string | `"neutral"` | `"neutral"`, `"accent"`, `"#RRGGBB"`, `"#RGB"` | Color of the active pill. `"neutral"` tracks dark (`#D8D8D8`) and light (`#1F1F1F`) taskbar themes. `"accent"` reads the Windows accent color. |
 | `anchor` | string | `"taskbar-left"` | `"taskbar-left"`, `"taskbar-right"` | `"taskbar-left"` offsets from the left edge of the taskbar. `"taskbar-right"` aligns immediately left of `TrayNotifyWnd` on the primary taskbar or the right edge on secondary taskbars. |
@@ -35,6 +37,36 @@ If the file does not exist, `vdesk-bar` runs with defaults and does not create a
 | `fallbackKeystrokeSwitch` | boolean | `false` | `true`, `false` | Only applies in Tier 2 registry fallback mode. When `true`, clicks and scroll steps synthesize `Win+Ctrl+Left` or `Win+Ctrl+Right` via `SendInput`. |
 | `font` | string | `"system"` | `"system"`, `"mono"`, or a font family name | Font used in `numbers` and `names` modes. `"system"` resolves to `Segoe UI Variable Text`; `"mono"` resolves to `Cascadia Mono`. |
 | `monitors` | object | `{}` | Map of monitor key to override object | Optional per-monitor placement and visibility overrides. See [Per-monitor overrides](#per-monitor-overrides). |
+
+## Astur workspaces
+
+Run [Astur v3.0.2](https://github.com/Page011/Astur/releases/tag/v3.0.2) separately. Only `astur-windows-x64.exe` is required. In [Astur's configuration](https://github.com/Page011/Astur/blob/v3.0.2/crates/astur-config/src/lib.rs#L1565), edit these settings in `%APPDATA%\Astur\astur.conf`.
+
+```ini
+status_bar = none
+yasb_enabled = true
+yasb_port = 6123
+```
+
+This enables Astur's [local WebSocket server](https://github.com/Page011/Astur/blob/v3.0.2/integrations/yasb/README.md) and disables its own bar. You can leave RSB and YASB uninstalled. Astur controls tiling and layout independently.
+
+Merge these fields into `vdesk-bar`'s `config.json`. Omit `astur` to use the default endpoint.
+
+```json
+{
+  "workspaceProvider": "astur",
+  "astur": { "endpoint": "ws://127.0.0.1:6123" }
+}
+```
+
+Each taskbar shows the workspaces Astur assigns to that monitor. The bar matches Windows monitor handles, highlights the displayed workspace and uses Astur's window count for occupancy. The `names` style shows `displayName`. Click a workspace to select it or scroll to its neighbor on that monitor. Scrolling stops at either end.
+
+- With `workspace_mode = shared`, Astur distributes global workspace numbers across monitors. A taskbar can show 1, 3 and 5 while another shows 2, 4 and 6. `vdesk-barctl status` lists all numbers and marks the focused workspace. `vdesk-barctl switch 3` targets global workspace 3.
+- With `workspace_mode = per_monitor`, each monitor starts at 1. Both CLI commands use Astur's focused monitor. Moving the pointer alone does not select a CLI target.
+
+The bar subscribes to changes and queries Astur after each event. A switch request queues a command. The indicator changes when Astur reports the new state. If Astur disconnects, the strips clear and the bar retries every two seconds. Run `vdesk-barctl status` or `vdesk-barctl doctor` to see the error. The latter also lists workspace numbers per taskbar.
+
+Set `workspaceProvider` back to `"native"` to resume Windows desktop tracking. Both settings hot-reload. The providers never synchronize workspaces or switch each other's desktops.
 
 ## Per-monitor overrides
 

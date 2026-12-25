@@ -1,5 +1,6 @@
 use crate::animation::{AnimationTarget, BarAnimation};
 use crate::config::{ActiveColor, BarStyle, Config, RgbColor};
+use crate::model::WorkspaceId;
 use crate::model::{DesktopInfo, DesktopSnapshot};
 
 pub const OUTER_PADDING_X: f32 = 8.0;
@@ -111,10 +112,7 @@ pub struct RectDip {
 
 impl RectDip {
     pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x
-            && px <= self.x + self.width
-            && py >= self.y
-            && py <= self.y + self.height
+        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
     }
 
     pub fn center_x(&self) -> f32 {
@@ -128,7 +126,7 @@ impl RectDip {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutItem {
-    pub desktop_id: [u8; 16],
+    pub desktop_id: WorkspaceId,
     pub desktop_index: usize,
     pub label: String,
     pub is_active: bool,
@@ -268,7 +266,7 @@ pub fn build_animation_targets(
                 BarStyle::Names => NAME_MAX_WIDTH,
             };
             AnimationTarget {
-                desktop_id: d.id,
+                desktop_id: d.id.clone(),
                 width_dip,
                 opacity: target_opacity(d, config.show_occupied_indicators),
             }
@@ -334,7 +332,14 @@ pub fn compute_layout(
                     .unwrap_or(default_opacity);
                 let show_subdot =
                     !desktop.is_active && desktop.is_occupied && config.show_occupied_indicators;
-                (w, NUMBER_PILL_HEIGHT, NUMBER_PILL_RADIUS, label, op, show_subdot)
+                (
+                    w,
+                    NUMBER_PILL_HEIGHT,
+                    NUMBER_PILL_RADIUS,
+                    label,
+                    op,
+                    show_subdot,
+                )
             }
             BarStyle::Names => {
                 let raw_label = desktop.display_name();
@@ -349,7 +354,14 @@ pub fn compute_layout(
                     .unwrap_or(default_opacity);
                 let show_subdot =
                     !desktop.is_active && desktop.is_occupied && config.show_occupied_indicators;
-                (w, NAME_PILL_HEIGHT, NUMBER_PILL_RADIUS, label, op, show_subdot)
+                (
+                    w,
+                    NAME_PILL_HEIGHT,
+                    NUMBER_PILL_RADIUS,
+                    label,
+                    op,
+                    show_subdot,
+                )
             }
         };
 
@@ -362,7 +374,7 @@ pub fn compute_layout(
         };
 
         items.push(LayoutItem {
-            desktop_id: desktop.id,
+            desktop_id: desktop.id.clone(),
             desktop_index: desktop.index,
             label,
             is_active: desktop.is_active,
@@ -439,21 +451,21 @@ mod tests {
             can_switch: true,
             desktops: vec![
                 DesktopInfo {
-                    id: [1; 16],
+                    id: WorkspaceId::Native([1; 16]),
                     index: 1,
                     name: Some("Work".into()),
                     is_active: true,
                     is_occupied: true,
                 },
                 DesktopInfo {
-                    id: [2; 16],
+                    id: WorkspaceId::Native([2; 16]),
                     index: 2,
                     name: Some("Very Long Virtual Desktop Name That Exceeds Ninety Six Dip".into()),
                     is_active: false,
                     is_occupied: true,
                 },
                 DesktopInfo {
-                    id: [3; 16],
+                    id: WorkspaceId::Native([3; 16]),
                     index: 3,
                     name: None,
                     is_active: false,

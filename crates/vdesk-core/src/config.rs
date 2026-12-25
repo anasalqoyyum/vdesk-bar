@@ -189,9 +189,33 @@ pub struct ResolvedMonitorConfig {
     pub offset_y: i32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceProvider {
+    #[default]
+    Native,
+    Astur,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AsturConfig {
+    pub endpoint: String,
+}
+
+impl Default for AsturConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: "ws://127.0.0.1:6123".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
+    pub workspace_provider: WorkspaceProvider,
+    pub astur: AsturConfig,
     pub style: BarStyle,
     pub active_color: ActiveColor,
     pub anchor: Anchor,
@@ -211,6 +235,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            workspace_provider: WorkspaceProvider::Native,
+            astur: AsturConfig::default(),
             style: BarStyle::Dots,
             active_color: ActiveColor::Neutral,
             anchor: Anchor::TaskbarLeft,
@@ -230,6 +256,8 @@ impl Default for Config {
 }
 
 const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "workspaceProvider",
+    "astur",
     "style",
     "activeColor",
     "anchor",
@@ -285,6 +313,20 @@ impl Config {
         }
 
         let config: Config = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        if config.workspace_provider == WorkspaceProvider::Astur {
+            let address = config
+                .astur
+                .endpoint
+                .trim_end_matches('/')
+                .strip_prefix("ws://")
+                .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
+            if !address.is_some_and(|a| a.ip().is_loopback() && a.port() != 0) {
+                return Err(
+                    "astur.endpoint must be a loopback WebSocket URL such as ws://127.0.0.1:6123"
+                        .into(),
+                );
+            }
+        }
         Ok((config, warnings))
     }
 
@@ -400,6 +442,11 @@ impl ConfigStore {
 
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    pub fn restore_after_error(&mut self, previous: Config, error: String) {
+        self.current = previous;
+        self.last_error = Some(error);
     }
 
     pub fn reload(&mut self) -> ConfigLoadOutcome {
@@ -526,6 +573,22 @@ mod tests {
     }
 
     #[test]
+    fn workspace_provider_defaults_and_errors() {
+        assert_eq!(
+            Config::parse_json_str("{}").unwrap().0.workspace_provider,
+            WorkspaceProvider::Native
+        );
+        let (cfg, warnings) = Config::parse_json_str(r#"{"workspaceProvider":"astur"}"#).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.astur.endpoint, "ws://127.0.0.1:6123");
+        assert!(Config::parse_json_str(r#"{"workspaceProvider":"unknown"}"#).is_err());
+        assert!(Config::parse_json_str(
+            r#"{"workspaceProvider":"astur","astur":{"endpoint":"ws://192.168.1.1:1234"}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
     fn invalid_json_keeps_previous_valid_config() {
         let dir = env::temp_dir().join(format!(
             "vdesk-core-test-{}",
@@ -563,8 +626,14 @@ mod tests {
 
     #[test]
     fn hex_color_and_font_parsing() {
-        assert_eq!(RgbColor::parse_hex("#abc"), Some(RgbColor::new(0xAA, 0xBB, 0xCC)));
-        assert_eq!(RgbColor::parse_hex("#123456"), Some(RgbColor::new(0x12, 0x34, 0x56)));
+        assert_eq!(
+            RgbColor::parse_hex("#abc"),
+            Some(RgbColor::new(0xAA, 0xBB, 0xCC))
+        );
+        assert_eq!(
+            RgbColor::parse_hex("#123456"),
+            Some(RgbColor::new(0x12, 0x34, 0x56))
+        );
         assert_eq!(RgbColor::parse_hex("123456"), None);
         let (cfg, _) = Config::parse_json_str(r#"{"activeColor":"accent","font":"mono"}"#).unwrap();
         assert_eq!(cfg.active_color, ActiveColor::Accent);

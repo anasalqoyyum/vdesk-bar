@@ -1,10 +1,10 @@
 use std::mem::size_of;
-use vdesk_core::{Anchor, ResolvedMonitorConfig, dip_to_px};
+use vdesk_core::{dip_to_px, Anchor, ResolvedMonitorConfig};
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
-    ScreenToClient,
+    GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -16,6 +16,7 @@ const MONITORINFOF_PRIMARY: u32 = 1;
 #[derive(Debug, Clone)]
 pub struct TaskbarInfo {
     pub taskbar_hwnd: HWND,
+    pub monitor_handle: isize,
     pub monitor_index: usize,
     pub device_name: String,
     pub is_primary: bool,
@@ -55,7 +56,14 @@ pub fn discover_taskbars() -> Vec<TaskbarInfo> {
     }
 
     // Deterministic order: primary monitor first (index 0), then left-to-right, top-to-bottom.
-    list.sort_by_key(|t| (!t.is_primary, t.monitor_left, t.monitor_top, t.device_name.clone()));
+    list.sort_by_key(|t| {
+        (
+            !t.is_primary,
+            t.monitor_left,
+            t.monitor_top,
+            t.device_name.clone(),
+        )
+    });
     for (i, item) in list.iter_mut().enumerate() {
         item.monitor_index = i;
     }
@@ -88,7 +96,8 @@ fn inspect_taskbar(hwnd: HWND, is_shell_tray: bool) -> Option<TaskbarInfo> {
                 .position(|&c| c == 0)
                 .unwrap_or(mon_info.szDevice.len());
             let name = String::from_utf16_lossy(&mon_info.szDevice[..end]);
-            let primary = is_shell_tray || (mon_info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            let primary =
+                is_shell_tray || (mon_info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
             (
                 name,
                 primary,
@@ -113,6 +122,7 @@ fn inspect_taskbar(hwnd: HWND, is_shell_tray: bool) -> Option<TaskbarInfo> {
 
         Some(TaskbarInfo {
             taskbar_hwnd: hwnd,
+            monitor_handle: hmon.0 as isize,
             monitor_index: 0,
             device_name,
             is_primary,
@@ -155,9 +165,12 @@ pub fn compute_host_placement(
 fn find_right_anchor_edge_px(taskbar: &TaskbarInfo) -> i32 {
     unsafe {
         if taskbar.is_primary {
-            if let Ok(tray) =
-                FindWindowExW(taskbar.taskbar_hwnd, HWND::default(), w!("TrayNotifyWnd"), None)
-            {
+            if let Ok(tray) = FindWindowExW(
+                taskbar.taskbar_hwnd,
+                HWND::default(),
+                w!("TrayNotifyWnd"),
+                None,
+            ) {
                 if !tray.0.is_null() {
                     let mut tray_rect = RECT::default();
                     if GetWindowRect(tray, &mut tray_rect).is_ok() {

@@ -24,6 +24,8 @@ pub struct TaskbarHostDiagnostics {
     pub dpi: u32,
     pub rect: [i32; 4],
     pub is_primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub astur_workspaces: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +39,8 @@ pub struct DoctorReport {
     pub force_fallback: bool,
     pub desktop_count: usize,
     pub active_desktop_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub astur_error: Option<String>,
     pub last_com_error: Option<String>,
     pub config_path: String,
     pub config_exists: bool,
@@ -71,7 +75,11 @@ impl DoctorReport {
                 .map(|i| i.to_string())
                 .unwrap_or_else(|| "none".to_owned())
         );
-        if let Some(err) = &self.last_com_error {
+        if self.backend_mode == BackendMode::Astur {
+            if let Some(err) = &self.astur_error {
+                let _ = writeln!(out, "Astur unavailable: {err}");
+            }
+        } else if let Some(err) = &self.last_com_error {
             let _ = writeln!(out, "Last COM error: {err}");
         } else {
             let _ = writeln!(out, "Last COM error: none");
@@ -99,7 +107,11 @@ impl DoctorReport {
         );
         let _ = writeln!(out, "Taskbars ({}):", self.taskbars.len());
         for tb in &self.taskbars {
-            let role = if tb.is_primary { "primary" } else { "secondary" };
+            let role = if tb.is_primary {
+                "primary"
+            } else {
+                "secondary"
+            };
             let _ = writeln!(
                 out,
                 "  [{}] {} ({}) taskbar={} host={} dpi={} rect=({}, {}, {}x{})",
@@ -114,6 +126,9 @@ impl DoctorReport {
                 tb.rect[2],
                 tb.rect[3],
             );
+            if let Some(indices) = &tb.astur_workspaces {
+                let _ = writeln!(out, "    Astur workspaces: {indices:?}");
+            }
         }
         out
     }
@@ -165,7 +180,7 @@ mod tests {
                 windows_build: "26300.10251".into(),
                 can_switch: true,
                 desktops: vec![DesktopInfo {
-                    id: [0xAB; 16],
+                    id: crate::model::WorkspaceId::Native([0xAB; 16]),
                     index: 1,
                     name: Some("Main".into()),
                     is_active: true,
@@ -193,6 +208,7 @@ mod tests {
             force_fallback: false,
             desktop_count: 2,
             active_desktop_index: Some(1),
+            astur_error: None,
             last_com_error: None,
             config_path: r"C:\Users\doubl\.config\vdesk-bar\config.json".into(),
             config_exists: false,
@@ -208,6 +224,7 @@ mod tests {
                 dpi: 144,
                 rect: [18, 0, 120, 72],
                 is_primary: true,
+                astur_workspaces: None,
             }],
         };
         let text = report.format_human();

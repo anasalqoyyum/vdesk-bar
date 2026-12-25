@@ -1,12 +1,13 @@
-use crate::backend::{BackendWorker, WorkerCommand};
+use crate::backend::WorkerCommand;
 use crate::config_watch::ConfigWatcher;
 use crate::ipc_pipe::{IpcPipeServer, PendingIpcRequest};
+use crate::provider::{Provider, Views};
 use crate::renderer::{GraphicsDevice, HostSurface, RenderOutcome};
 use crate::sys::{
     copy_text_to_clipboard, is_reduced_motion, open_file_in_shell, read_taskbar_theme,
     read_windows_accent, sync_launch_at_login, windows_version_and_build,
 };
-use crate::taskbar::{TaskbarInfo, compute_host_placement, discover_taskbars, format_hwnd};
+use crate::taskbar::{compute_host_placement, discover_taskbars, format_hwnd, TaskbarInfo};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -14,39 +15,37 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use vdesk_core::layout::build_animation_targets;
 use vdesk_core::{
-    BarAnimation, BarLayout, BarStyle, ConfigStore, DesktopSnapshot, DoctorReport, IpcRequest,
-    IpcResponse, LayoutOptions, PIPE_NAME, RgbColor, TaskbarHostDiagnostics, TaskbarTheme,
-    compute_layout, px_to_dip, resolve_config_path, resolve_palette,
+    compute_layout, px_to_dip, resolve_config_path, resolve_palette, BarAnimation, BarLayout,
+    BarStyle, ConfigStore, DoctorReport, IpcRequest, IpcResponse, LayoutOptions, RgbColor,
+    TaskbarHostDiagnostics, TaskbarTheme, PIPE_NAME,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HWND_TOP,
-    IDI_APPLICATION, LoadIconW, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SWP_NOACTIVATE, SetForegroundWindow,
-    SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_POINTERACTIVATE, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_VISIBLE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos,
+    TrackPopupMenuEx, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOP, IDI_APPLICATION,
+    MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    PA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC, PM_REMOVE, SWP_NOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_POINTERACTIVATE,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_VISIBLE,
 };
 
 const MSG_CLASS_NAME: PCWSTR = w!("VdeskBarMessageWindow");
@@ -93,7 +92,7 @@ struct AppState {
     message_hwnd: HWND,
     wm_taskbar_created: u32,
     config_store: ConfigStore,
-    snapshot: DesktopSnapshot,
+    views: Views,
     theme: TaskbarTheme,
     accent: Option<RgbColor>,
     reduced_motion: bool,
@@ -102,7 +101,7 @@ struct AppState {
     last_scroll_at: Option<Instant>,
     gfx: Option<GraphicsDevice>,
     hosts: HashMap<isize, HostWindow>,
-    worker: BackendWorker,
+    worker: Provider,
     _config_watcher: Option<ConfigWatcher>,
     ipc_server: Option<IpcPipeServer>,
     ipc_rx: mpsc::Receiver<PendingIpcRequest>,
@@ -148,9 +147,8 @@ pub fn run_app(options: AppOptions) -> Result<(), String> {
 }
 
 fn run_app_inner(options: AppOptions) -> Result<(), String> {
-    let hinstance = unsafe {
-        GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?
-    };
+    let hinstance =
+        unsafe { GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))? };
 
     register_window_classes(hinstance.into())?;
 
@@ -179,18 +177,20 @@ fn run_app_inner(options: AppOptions) -> Result<(), String> {
     let _ = sync_launch_at_login(config_store.config().launch_at_login);
 
     let (windows_version, windows_build) = windows_version_and_build();
-    let worker = BackendWorker::start(
+    let worker = Provider::start(
         message_hwnd,
         WM_APP_STATE_UPDATED,
         options.force_fallback,
-        config_store.config().fallback_keystroke_switch,
+        config_store.config(),
+        &windows_build,
     )?;
 
-    let config_watcher = ConfigWatcher::start(config_path, message_hwnd, WM_APP_CONFIG_CHANGED).ok();
+    let config_watcher =
+        ConfigWatcher::start(config_path, message_hwnd, WM_APP_CONFIG_CHANGED).ok();
     let (ipc_tx, ipc_rx) = mpsc::channel::<PendingIpcRequest>();
     let ipc_server = IpcPipeServer::start(message_hwnd, WM_APP_IPC_REQUEST, ipc_tx).ok();
 
-    let snapshot = worker.snapshot();
+    let views = worker.views();
     let gfx = GraphicsDevice::new().ok();
     let start_instant = Instant::now();
 
@@ -201,7 +201,7 @@ fn run_app_inner(options: AppOptions) -> Result<(), String> {
         message_hwnd,
         wm_taskbar_created,
         config_store,
-        snapshot,
+        views,
         theme: read_taskbar_theme(),
         accent: read_windows_accent(),
         reduced_motion: is_reduced_motion(),
@@ -283,7 +283,16 @@ impl AppState {
     }
 
     fn sync_animation_targets(&mut self) {
-        let targets = build_animation_targets(&self.snapshot, self.config_store.config());
+        let cfg = self.config_store.config();
+        let targets = if self.views.monitors.is_empty() {
+            build_animation_targets(&self.views.cli, cfg)
+        } else {
+            self.views
+                .monitors
+                .values()
+                .flat_map(|view| build_animation_targets(view, cfg))
+                .collect()
+        };
         let now_ms = self.now_ms();
         self.animation
             .sync_targets(&targets, now_ms, self.reduced_motion);
@@ -396,8 +405,13 @@ impl AppState {
         let dpi_raw = unsafe { GetDpiForWindow(host_hwnd) };
         let dpi = if dpi_raw == 0 { taskbar.dpi } else { dpi_raw };
         let surface = self.gfx.as_ref().and_then(|g| {
-            g.create_surface(host_hwnd, placement.width as u32, placement.height as u32, dpi)
-                .ok()
+            g.create_surface(
+                host_hwnd,
+                placement.width as u32,
+                placement.height as u32,
+                dpi,
+            )
+            .ok()
         });
 
         self.hosts.insert(
@@ -417,6 +431,13 @@ impl AppState {
     fn compute_host_layout(&mut self, taskbar: &TaskbarInfo) -> BarLayout {
         let height_dip = px_to_dip(taskbar.client_height_px as f32, taskbar.dpi);
         let cfg = self.config_store.config();
+        let Some(snapshot) = self.views.monitor(taskbar.monitor_handle) else {
+            return BarLayout {
+                width_dip: 1.0,
+                height_dip,
+                items: Vec::new(),
+            };
+        };
         let font_family = cfg.font.family_name().to_owned();
 
         if cfg.style == BarStyle::Dots {
@@ -425,7 +446,7 @@ impl AppState {
                 animation: Some(&self.animation),
                 measure_text_dip: None,
             };
-            return compute_layout(&self.snapshot, cfg, &opts);
+            return compute_layout(snapshot, cfg, &opts);
         }
 
         let gfx_opt = self.gfx.as_mut();
@@ -442,7 +463,7 @@ impl AppState {
             animation: Some(&self.animation),
             measure_text_dip: Some(&measure),
         };
-        compute_layout(&self.snapshot, cfg, &opts)
+        compute_layout(snapshot, cfg, &opts)
     }
 
     fn relayout_and_render_all(&mut self) {
@@ -592,18 +613,41 @@ impl AppState {
     }
 
     fn reload_config(&mut self) {
+        let previous = self.config_store.config().clone();
         let _ = self.config_store.reload();
         let cfg = self.config_store.config();
-        let _ = sync_launch_at_login(cfg.launch_at_login);
-        self.worker
-            .send(WorkerCommand::UpdateFallbackKeystroke(cfg.fallback_keystroke_switch));
+        if cfg.workspace_provider != previous.workspace_provider
+            || (matches!(self.worker, Provider::Astur(_)) && cfg.astur != previous.astur)
+        {
+            match Provider::start(
+                self.message_hwnd,
+                WM_APP_STATE_UPDATED,
+                self.options.force_fallback,
+                cfg,
+                &self.windows_build,
+            ) {
+                Ok(worker) => {
+                    self.worker = worker;
+                    self.views = self.worker.views();
+                }
+                Err(error) => {
+                    self.config_store.restore_after_error(previous, error);
+                    return;
+                }
+            }
+        } else if let Provider::Native(worker) = &self.worker {
+            worker.send(WorkerCommand::UpdateFallbackKeystroke(
+                cfg.fallback_keystroke_switch,
+            ));
+        }
+        let _ = sync_launch_at_login(self.config_store.config().launch_at_login);
         self.sync_tray_icon();
         self.sync_animation_targets();
         self.reconcile_taskbars();
     }
 
     fn on_state_updated(&mut self) {
-        self.snapshot = self.worker.snapshot();
+        self.views = self.worker.views();
         self.sync_animation_targets();
         self.relayout_and_render_all();
     }
@@ -613,7 +657,7 @@ impl AppState {
         self.tray_icon_active = false;
         self.reconcile_taskbars();
         self.sync_tray_icon();
-        self.worker.send(WorkerCommand::ReconnectCom);
+        self.worker.refresh(true);
     }
 
     fn on_theme_changed(&mut self) {
@@ -635,6 +679,13 @@ impl AppState {
                 dpi: h.taskbar.dpi,
                 rect: h.rect,
                 is_primary: h.taskbar.is_primary,
+                astur_workspaces: matches!(self.worker, Provider::Astur(_)).then(|| {
+                    self.views
+                        .monitors
+                        .get(&h.taskbar.monitor_handle)
+                        .map(|view| view.desktops.iter().map(|d| d.index).collect())
+                        .unwrap_or_default()
+                }),
             })
             .collect();
         taskbars.sort_by_key(|t| t.monitor_index);
@@ -643,12 +694,21 @@ impl AppState {
             app_version: self.options.app_version.clone(),
             windows_version: self.windows_version.clone(),
             windows_build: self.windows_build.clone(),
-            backend_mode: self.snapshot.backend_mode,
-            can_switch: self.snapshot.can_switch,
+            backend_mode: self.views.cli.backend_mode,
+            can_switch: self.views.cli.can_switch,
             force_fallback: self.options.force_fallback,
-            desktop_count: self.snapshot.desktops.len(),
-            active_desktop_index: self.snapshot.active_desktop().map(|d| d.index),
-            last_com_error: self.snapshot.last_error.clone(),
+            desktop_count: self.views.cli.desktops.len(),
+            active_desktop_index: self.views.cli.active_desktop().map(|d| d.index),
+            last_com_error: if matches!(self.worker, Provider::Native(_)) {
+                self.views.cli.last_error.clone()
+            } else {
+                None
+            },
+            astur_error: if matches!(self.worker, Provider::Astur(_)) {
+                self.views.cli.last_error.clone()
+            } else {
+                None
+            },
             config_path: self.config_store.path().display().to_string(),
             config_exists: self.config_store.exists(),
             config_error: self.config_store.last_error().map(str::to_owned),
@@ -668,30 +728,28 @@ impl AppState {
         for item in pending {
             let response = match item.request {
                 IpcRequest::Status => IpcResponse::Status {
-                    snapshot: self.snapshot.clone(),
+                    snapshot: self.views.cli.clone(),
                 },
                 IpcRequest::Switch { index } => {
-                    if index == 0 || index > self.snapshot.desktops.len() {
-                        IpcResponse::Error {
-                            message: format!(
-                                "desktop index {index} out of range (1..={})",
-                                self.snapshot.desktops.len()
-                            ),
-                        }
-                    } else if !self.snapshot.can_switch {
-                        IpcResponse::Error {
+                    let view = &self.views.cli;
+                    match view.desktops.iter().find(|d| d.index == index) {
+                        _ if !view.can_switch && matches!(self.worker, Provider::Astur(_)) =>
+                            IpcResponse::Error { message: view.status_summary() },
+                        None => IpcResponse::Error {
+                            message: format!("desktop index {index} out of range (1..={})",view.desktops.len()),
+                        },
+                        Some(_) if !view.can_switch => IpcResponse::Error {
                             message: "desktop switching is disabled in current fallback mode (set fallbackKeystrokeSwitch: true to enable)".to_owned(),
-                        }
-                    } else {
-                        self.worker.send(WorkerCommand::SwitchToIndex(index));
-                        IpcResponse::Ok {
-                            message: Some(format!("switching to desktop {index}")),
+                        },
+                        Some(desktop) => {
+                            self.worker.switch(desktop);
+                            IpcResponse::Ok { message: Some(format!("switching to desktop {index}")) }
                         }
                     }
                 }
                 IpcRequest::Refresh => {
                     self.reconcile_taskbars();
-                    self.worker.send(WorkerCommand::Refresh);
+                    self.worker.refresh(false);
                     IpcResponse::Ok {
                         message: Some("refreshed".to_owned()),
                     }
@@ -718,8 +776,8 @@ impl AppState {
 
     fn context_menu_snapshot(&self) -> (HWND, String, bool) {
         let status_line = match self.config_store.last_error() {
-            Some(_) => format!("{} - Config Error", self.snapshot.status_summary()),
-            None => self.snapshot.status_summary(),
+            Some(_) => format!("{} - Config Error", self.views.cli.status_summary()),
+            None => self.views.cli.status_summary(),
         };
         (
             self.message_hwnd,
@@ -737,7 +795,7 @@ impl AppState {
             CMD_RELOAD_CONFIG => self.reload_config(),
             CMD_REFRESH_DESKTOPS => {
                 self.reconcile_taskbars();
-                self.worker.send(WorkerCommand::Refresh);
+                self.worker.refresh(false);
             }
             CMD_TOGGLE_LOGIN => {
                 let next = !self.config_store.config().launch_at_login;
@@ -826,7 +884,12 @@ fn show_context_menu_modal() {
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_wide.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG as usize, w!("Open Config"));
-        let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD_CONFIG as usize, w!("Reload Config"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_RELOAD_CONFIG as usize,
+            w!("Reload Config"),
+        );
         let _ = AppendMenuW(
             menu,
             MF_STRING,
@@ -937,7 +1000,7 @@ unsafe extern "system" fn message_wnd_proc(
             WM_POWERBROADCAST => {
                 if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
                     app.reconcile_taskbars();
-                    app.worker.send(WorkerCommand::Refresh);
+                    app.worker.refresh(false);
                 }
                 true
             }
@@ -1026,18 +1089,19 @@ unsafe extern "system" fn host_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             with_app(|app| {
-                let target = app
-                    .hosts
-                    .get(&host_key)
-                    .and_then(|h| h.layout.hit_test_px(x, y, h.taskbar.dpi));
-                if let Some(index) = target {
-                    let already_active = app
-                        .snapshot
-                        .active_desktop()
-                        .map(|d| d.index == index)
-                        .unwrap_or(false);
-                    if !already_active {
-                        app.worker.send(WorkerCommand::SwitchToIndex(index));
+                let Some(host) = app.hosts.get(&host_key) else {
+                    return;
+                };
+                let Some(view) = app.views.monitor(host.taskbar.monitor_handle) else {
+                    return;
+                };
+                if let Some(index) = host.layout.hit_test_px(x, y, host.taskbar.dpi) {
+                    if let Some(target) = view
+                        .desktops
+                        .iter()
+                        .find(|d| d.index == index && !d.is_active)
+                    {
+                        app.worker.switch(target);
                     }
                 }
             });
@@ -1061,7 +1125,13 @@ unsafe extern "system" fn host_wnd_proc(
                 }
                 app.last_scroll_at = Some(now);
                 let step = if delta > 0 { -1 } else { 1 };
-                app.worker.send(WorkerCommand::StepRelative(step));
+                if let Some(view) = app
+                    .hosts
+                    .get(&host_key)
+                    .and_then(|host| app.views.monitor(host.taskbar.monitor_handle))
+                {
+                    app.worker.step(view, step);
+                }
             });
             return LRESULT(0);
         }

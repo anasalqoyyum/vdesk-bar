@@ -1,8 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 use vdesk_core::{
-    BackendMode, ConfigStore, DoctorReport, IpcRequest, IpcResponse, PIPE_NAME,
-    resolve_config_path,
+    resolve_config_path, BackendMode, ConfigStore, DoctorReport, IpcRequest, IpcResponse, PIPE_NAME,
 };
 
 fn print_help() {
@@ -10,8 +9,8 @@ fn print_help() {
         "vdesk-barctl {}\n\n\
 Usage: vdesk-barctl <COMMAND>\n\n\
 Commands:\n  \
-  status [--json]   Print current virtual desktops, active state, and backend tier\n  \
-  switch <index>    Switch to the 1-based virtual desktop index\n  \
+  status [--json]   Print workspaces, active state and provider\n  \
+  switch <index>    Switch by 1-based index (Astur per-monitor uses the focused monitor)\n  \
   refresh           Force taskbar and virtual desktop reconciliation\n  \
   reload-config     Reload config.json immediately\n  \
   init-config       Create default config.json if it does not exist\n  \
@@ -208,6 +207,7 @@ fn build_offline_doctor(pipe_err: String) -> DoctorReport {
             dpi: t.dpi,
             rect: [0, 0, t.client_width_px, t.client_height_px],
             is_primary: t.is_primary,
+            astur_workspaces: None,
         })
         .collect();
 
@@ -220,6 +220,7 @@ fn build_offline_doctor(pipe_err: String) -> DoctorReport {
         force_fallback: false,
         desktop_count: 0,
         active_desktop_index: None,
+        astur_error: None,
         last_com_error: Some(pipe_err),
         config_path: config_store.path().display().to_string(),
         config_exists: config_store.exists(),

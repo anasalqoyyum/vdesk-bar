@@ -1,3 +1,4 @@
+use crate::model::WorkspaceId;
 use std::collections::HashMap;
 
 pub const ANIMATION_DURATION_MS: u64 = 180;
@@ -8,9 +9,9 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AnimationTarget {
-    pub desktop_id: [u8; 16],
+    pub desktop_id: WorkspaceId,
     pub width_dip: f32,
     pub opacity: f32,
 }
@@ -41,7 +42,13 @@ impl ItemTrack {
         }
     }
 
-    fn set_target(&mut self, target_width: f32, target_opacity: f32, now_ms: u64, reduced_motion: bool) {
+    fn set_target(
+        &mut self,
+        target_width: f32,
+        target_opacity: f32,
+        now_ms: u64,
+        reduced_motion: bool,
+    ) {
         let width_same = (self.to_width - target_width).abs() < 0.01;
         let opacity_same = (self.to_opacity - target_opacity).abs() < 0.005;
         if width_same && opacity_same {
@@ -88,7 +95,7 @@ impl ItemTrack {
 
 #[derive(Debug, Default, Clone)]
 pub struct BarAnimation {
-    tracks: HashMap<[u8; 16], ItemTrack>,
+    tracks: HashMap<WorkspaceId, ItemTrack>,
 }
 
 impl BarAnimation {
@@ -107,7 +114,7 @@ impl BarAnimation {
                 .copied()
                 .unwrap_or_else(|| ItemTrack::settled(target.width_dip, target.opacity, now_ms));
             track.set_target(target.width_dip, target.opacity, now_ms, reduced_motion);
-            next.insert(target.desktop_id, track);
+            next.insert(target.desktop_id.clone(), track);
         }
         self.tracks = next;
     }
@@ -126,7 +133,7 @@ impl BarAnimation {
         self.tracks.values().any(|t| t.active)
     }
 
-    pub fn current(&self, desktop_id: &[u8; 16]) -> Option<(f32, f32)> {
+    pub fn current(&self, desktop_id: &WorkspaceId) -> Option<(f32, f32)> {
         self.tracks
             .get(desktop_id)
             .map(|t| (t.current_width, t.current_opacity))
@@ -153,15 +160,23 @@ mod tests {
 
     #[test]
     fn animation_interpolates_and_settles_at_180ms() {
-        let id1 = [1u8; 16];
-        let id2 = [2u8; 16];
+        let id1 = WorkspaceId::Native([1u8; 16]);
+        let id2 = WorkspaceId::Native([2u8; 16]);
         let mut anim = BarAnimation::new();
 
         // Initial sync settles immediately without animating.
         anim.sync_targets(
             &[
-                AnimationTarget { desktop_id: id1, width_dip: 18.0, opacity: 1.0 },
-                AnimationTarget { desktop_id: id2, width_dip: 8.0, opacity: 0.34 },
+                AnimationTarget {
+                    desktop_id: id1.clone(),
+                    width_dip: 18.0,
+                    opacity: 1.0,
+                },
+                AnimationTarget {
+                    desktop_id: id2.clone(),
+                    width_dip: 8.0,
+                    opacity: 0.34,
+                },
             ],
             1000,
             false,
@@ -171,8 +186,16 @@ mod tests {
         // Switch active from id1 to id2.
         anim.sync_targets(
             &[
-                AnimationTarget { desktop_id: id1, width_dip: 8.0, opacity: 0.82 },
-                AnimationTarget { desktop_id: id2, width_dip: 18.0, opacity: 1.0 },
+                AnimationTarget {
+                    desktop_id: id1.clone(),
+                    width_dip: 8.0,
+                    opacity: 0.82,
+                },
+                AnimationTarget {
+                    desktop_id: id2.clone(),
+                    width_dip: 18.0,
+                    opacity: 1.0,
+                },
             ],
             1000,
             false,
@@ -197,15 +220,23 @@ mod tests {
 
     #[test]
     fn reduced_motion_snaps_in_one_frame() {
-        let id1 = [1u8; 16];
+        let id1 = WorkspaceId::Native([1u8; 16]);
         let mut anim = BarAnimation::new();
         anim.sync_targets(
-            &[AnimationTarget { desktop_id: id1, width_dip: 8.0, opacity: 0.34 }],
+            &[AnimationTarget {
+                desktop_id: id1.clone(),
+                width_dip: 8.0,
+                opacity: 0.34,
+            }],
             0,
             true,
         );
         anim.sync_targets(
-            &[AnimationTarget { desktop_id: id1, width_dip: 18.0, opacity: 1.0 }],
+            &[AnimationTarget {
+                desktop_id: id1.clone(),
+                width_dip: 18.0,
+                opacity: 1.0,
+            }],
             10,
             true,
         );

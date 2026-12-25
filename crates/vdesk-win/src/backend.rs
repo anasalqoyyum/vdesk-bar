@@ -1,22 +1,22 @@
-use crate::occupancy::{OccupancyScanner, bytes_to_guid, guid_to_bytes};
-use crate::registry_vd::{RegistryKeyWatch, read_registry_desktops};
+use crate::occupancy::{bytes_to_guid, guid_to_bytes, OccupancyScanner};
+use crate::registry_vd::{read_registry_desktops, RegistryKeyWatch};
 use crate::sys::{send_desktop_step_keys, windows_version_and_build};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use vdesk_core::model::WorkspaceId;
 use vdesk_core::{BackendMode, DesktopInfo, DesktopSnapshot};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, PostMessageW, QS_ALLINPUT, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
+    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, TranslateMessage,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 const OCCUPANCY_DEBOUNCE_MS: u64 = 150;
@@ -283,7 +283,8 @@ impl WorkerState {
 
         if is_transient_com_error(&err) {
             // Explorer is restarting; schedule exponential backoff retry and use registry in the meantime.
-            self.com_reconnect_at = Some(Instant::now() + Duration::from_millis(self.com_backoff_ms));
+            self.com_reconnect_at =
+                Some(Instant::now() + Duration::from_millis(self.com_backoff_ms));
             self.com_backoff_ms = (self.com_backoff_ms * 2).min(5000);
         } else {
             // Unsupported build / E_NOINTERFACE -> stay in Tier 2 registry fallback.
@@ -304,6 +305,7 @@ impl WorkerState {
 
     fn refresh_snapshot(&mut self) {
         let next = match self.mode {
+            BackendMode::Astur => unreachable!("native worker"),
             BackendMode::ComFull => match self.read_com_snapshot() {
                 Ok(snap) => snap,
                 Err(err) => {
@@ -343,7 +345,7 @@ impl WorkerState {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
             desktops.push(DesktopInfo {
-                id,
+                id: WorkspaceId::Native(id),
                 index: i + 1,
                 name,
                 is_active: id == active_bytes,
@@ -363,16 +365,14 @@ impl WorkerState {
     fn read_registry_snapshot(&mut self) -> DesktopSnapshot {
         match read_registry_desktops() {
             Ok(reg) => {
-                let active_id = reg
-                    .current
-                    .or_else(|| reg.desktops.first().map(|d| d.id));
+                let active_id = reg.current.or_else(|| reg.desktops.first().map(|d| d.id));
                 let occupied = self.scanner.scan(active_id, false);
                 let desktops: Vec<DesktopInfo> = reg
                     .desktops
                     .into_iter()
                     .enumerate()
                     .map(|(i, entry)| DesktopInfo {
-                        id: entry.id,
+                        id: WorkspaceId::Native(entry.id),
                         index: i + 1,
                         name: entry.name,
                         is_active: active_id == Some(entry.id),
@@ -421,9 +421,13 @@ impl WorkerState {
         }
 
         match self.mode {
+            BackendMode::Astur => unreachable!("native worker"),
             BackendMode::ComFull => {
                 if let Some(desktop) = self.last_published.desktops.get(target_index - 1) {
-                    let guid = bytes_to_guid(&desktop.id);
+                    let WorkspaceId::Native(id) = &desktop.id else {
+                        return;
+                    };
+                    let guid = bytes_to_guid(id);
                     if let Err(err) = winvd::switch_desktop(guid) {
                         self.handle_com_failure(err);
                     } else {
@@ -547,14 +551,22 @@ fn worker_thread_main(
                 if deadline <= now {
                     0
                 } else {
-                    deadline.duration_since(now).as_millis().min(u32::MAX as u128) as u32
+                    deadline
+                        .duration_since(now)
+                        .as_millis()
+                        .min(u32::MAX as u128) as u32
                 }
             }
             None => windows::Win32::System::Threading::INFINITE,
         };
 
         let wait = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            MsgWaitForMultipleObjectsEx(
+                Some(&handles),
+                timeout_ms,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            )
         };
 
         // Drain any thread messages (WinEventHook callbacks are delivered via the STA message queue).

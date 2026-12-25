@@ -4,6 +4,7 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BackendMode {
+    Astur,
     ComFull,
     RegistryFallback,
     Unavailable,
@@ -12,6 +13,7 @@ pub enum BackendMode {
 impl BackendMode {
     pub fn short_label(self) -> &'static str {
         match self {
+            BackendMode::Astur => "Astur",
             BackendMode::ComFull => "COM",
             BackendMode::RegistryFallback => "Fallback",
             BackendMode::Unavailable => "Unavailable",
@@ -25,11 +27,25 @@ impl fmt::Display for BackendMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorkspaceId {
+    Native(
+        #[serde(
+            serialize_with = "serialize_guid",
+            deserialize_with = "deserialize_guid"
+        )]
+        [u8; 16],
+    ),
+    Astur {
+        name: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopInfo {
-    #[serde(serialize_with = "serialize_guid", deserialize_with = "deserialize_guid")]
-    pub id: [u8; 16],
+    pub id: WorkspaceId,
     pub index: usize,
     pub name: Option<String>,
     pub is_active: bool,
@@ -91,6 +107,12 @@ impl DesktopSnapshot {
 
     pub fn status_summary(&self) -> String {
         let count = self.desktops.len();
+        if self.backend_mode == BackendMode::Astur && !self.can_switch {
+            return format!(
+                "Astur unavailable: {}",
+                self.last_error.as_deref().unwrap_or("connecting")
+            );
+        }
         if count == 0 {
             return format!("No desktops ({})", self.backend_mode.short_label());
         }
@@ -132,6 +154,9 @@ pub fn format_guid(bytes: &[u8; 16]) -> String {
 
 /// Parses a GUID string with or without surrounding braces into raw Windows GUID bytes.
 pub fn parse_guid(input: &str) -> Option<[u8; 16]> {
+    if !input.is_ascii() {
+        return None;
+    }
     let trimmed = input.trim().trim_start_matches('{').trim_end_matches('}');
     let parts: Vec<&str> = trimmed.split('-').collect();
     if parts.len() != 5 {
@@ -202,21 +227,21 @@ mod tests {
             can_switch: true,
             desktops: vec![
                 DesktopInfo {
-                    id: [1; 16],
+                    id: crate::model::WorkspaceId::Native([1; 16]),
                     index: 1,
                     name: None,
                     is_active: true,
                     is_occupied: false,
                 },
                 DesktopInfo {
-                    id: [2; 16],
+                    id: crate::model::WorkspaceId::Native([2; 16]),
                     index: 2,
                     name: Some("Code".into()),
                     is_active: false,
                     is_occupied: true,
                 },
                 DesktopInfo {
-                    id: [3; 16],
+                    id: crate::model::WorkspaceId::Native([3; 16]),
                     index: 3,
                     name: None,
                     is_active: false,
@@ -243,7 +268,7 @@ mod tests {
             windows_build: "26300.10251".into(),
             can_switch: true,
             desktops: vec![DesktopInfo {
-                id: [1; 16],
+                id: crate::model::WorkspaceId::Native([1; 16]),
                 index: 1,
                 name: None,
                 is_active: true,

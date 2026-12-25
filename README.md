@@ -1,6 +1,6 @@
 # vdesk-bar
 
-Native Windows 11 taskbar virtual desktop indicator and mouse switcher written in Rust.
+A Windows 11 taskbar indicator and mouse switcher for native virtual desktops or [Astur workspaces](docs/configuration.md#astur-workspaces). Native desktops are the default.
 
 `vdesk-bar` embeds a transparent child window inside `Shell_TrayWnd` and `Shell_SecondaryTrayWnd`, draws active and inactive desktops with Direct2D and DirectComposition, and switches desktops on click or scroll without stealing focus.
 
@@ -94,6 +94,7 @@ Default path: `%USERPROFILE%\.config\vdesk-bar\config.json` (override with `VDES
 
 | Key | Default | Values |
 | :--- | :--- | :--- |
+| `workspaceProvider` | `"native"` | Choose Windows desktops or `"astur"` workspaces |
 | `style` | `"dots"` | `"dots"`, `"numbers"`, `"names"` |
 | `activeColor` | `"neutral"` | `"neutral"`, `"accent"`, or hex (`"#E6E6E6"`) |
 | `anchor` | `"taskbar-left"` | `"taskbar-left"`, `"taskbar-right"` |
