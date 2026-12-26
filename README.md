@@ -95,7 +95,7 @@ Default path: `%USERPROFILE%\.config\vdesk-bar\config.json` (override with `VDES
 
 | Key | Default | Values |
 | :--- | :--- | :--- |
-| `workspaceProvider` | `"native"` | Choose Windows desktops or `"astur"` workspaces |
+| `workspaceProvider` | `"native"` | Choose Windows desktops or `"astur"` workspaces. `"astur"` uses Windows desktops while Astur is unavailable |
 | `desktopManagement` | Disabled | Hotkeys to switch, create, and remove native desktops. See [Desktop management](docs/configuration.md#desktop-management) |
 | `style` | `"dots"` | `"dots"`, `"numbers"`, `"names"` |
 | `activeColor` | `"neutral"` | `"neutral"`, `"accent"`, or hex (`"#E6E6E6"`) |
