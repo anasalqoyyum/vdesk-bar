@@ -1,4 +1,6 @@
-use crate::occupancy::{bytes_to_guid, guid_to_bytes, OccupancyScanner};
+use crate::occupancy::{
+    bytes_to_guid, guid_to_bytes, is_explorer_unreachable, is_pinned, OccupancyScanner,
+};
 use crate::registry_vd::{read_registry_desktops, RegistryKeyWatch};
 use crate::sys::{send_desktop_step_keys, windows_version_and_build};
 use std::cell::RefCell;
@@ -9,13 +11,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use vdesk_core::model::WorkspaceId;
 use vdesk_core::{BackendMode, DesktopInfo, DesktopSnapshot};
+use windows::core::GUID;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, TranslateMessage,
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, MSG,
+    DispatchMessageW, GetAncestor, GetForegroundWindow, GetShellWindow, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostMessageW, SetForegroundWindow, TranslateMessage, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_ROOTOWNER, MSG,
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
@@ -45,9 +49,12 @@ impl From<winvd::DesktopEvent> for WakingDesktopEvent {
 pub enum WorkerCommand {
     SwitchToIndex(usize),
     StepRelative(isize),
+    SwitchOrCreate(usize),
+    MoveWindow { hwnd: isize, index: usize },
     Refresh,
     ReconnectCom,
     UpdateFallbackKeystroke(bool),
+    UpdateRemoveEmpty(bool),
     Shutdown,
 }
 
@@ -64,6 +71,7 @@ impl BackendWorker {
         notify_msg: u32,
         force_fallback: bool,
         fallback_keystroke_switch: bool,
+        remove_empty_desktops: bool,
     ) -> Result<Self, String> {
         let (_, build) = windows_version_and_build();
         let snapshot = Arc::new(Mutex::new(DesktopSnapshot::empty(build.clone())));
@@ -89,6 +97,7 @@ impl BackendWorker {
                     build,
                     force_fallback,
                     fallback_keystroke_switch,
+                    remove_empty_desktops,
                 );
             })
             .map_err(|e| format!("failed to spawn backend STA thread: {e}"))?;
@@ -225,6 +234,7 @@ struct WorkerState {
     windows_build: String,
     force_fallback: bool,
     fallback_keystroke_switch: bool,
+    remove_empty_desktops: bool,
     mode: BackendMode,
     last_error: Option<String>,
     scanner: OccupancyScanner,
@@ -307,7 +317,7 @@ impl WorkerState {
         let next = match self.mode {
             BackendMode::Astur => unreachable!("native worker"),
             BackendMode::ComFull => match self.read_com_snapshot() {
-                Ok(snap) => snap,
+                Ok(snap) => self.remove_empty_after_switch(snap),
                 Err(err) => {
                     self.handle_com_failure(err);
                     self.read_registry_snapshot()
@@ -360,6 +370,45 @@ impl WorkerState {
             desktops,
             last_error: self.last_error.clone(),
         })
+    }
+
+    /// Runs only when the active desktop changes, so a desktop just added in Task View survives
+    /// until the user has had a chance to use it.
+    fn remove_empty_after_switch(&mut self, snapshot: DesktopSnapshot) -> DesktopSnapshot {
+        let (Some(previous), Some(active)) = (
+            self.last_published.active_desktop(),
+            snapshot.active_desktop(),
+        ) else {
+            return snapshot;
+        };
+        if !self.remove_empty_desktops
+            || previous.id == active.id
+            || !self.scanner.last_scan_complete()
+        {
+            return snapshot;
+        }
+        let WorkspaceId::Native(active_id) = &active.id else {
+            return snapshot;
+        };
+        let fallback = bytes_to_guid(active_id);
+
+        let mut removed = 0;
+        for desktop in snapshot.removable_desktops().iter().rev() {
+            let WorkspaceId::Native(id) = &desktop.id else {
+                break;
+            };
+            if let Err(err) = winvd::remove_desktop(bytes_to_guid(id), fallback) {
+                self.handle_management_error(err);
+                break;
+            }
+            removed += 1;
+        }
+
+        let mut snapshot = snapshot;
+        snapshot
+            .desktops
+            .truncate(snapshot.desktops.len() - removed);
+        snapshot
     }
 
     fn read_registry_snapshot(&mut self) -> DesktopSnapshot {
@@ -451,6 +500,65 @@ impl WorkerState {
         }
     }
 
+    fn handle_switch_or_create(&mut self, index: usize) {
+        if self.mode != BackendMode::ComFull {
+            return;
+        }
+        let result = ensure_desktop(index).and_then(|target| {
+            if winvd::get_current_desktop()?.get_id()? != target {
+                winvd::switch_desktop(target)?;
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            self.handle_management_error(err);
+        }
+        self.refresh_snapshot();
+    }
+
+    fn handle_move_window(&mut self, hwnd: HWND, index: usize) {
+        if self.mode != BackendMode::ComFull {
+            return;
+        }
+        let window = root_owner(hwnd);
+        if !self.scanner.is_candidate_window(window) || is_pinned(window) {
+            return;
+        }
+        let result = ensure_desktop(index)
+            .and_then(|target| winvd::move_window_to_desktop(target, &window))
+            .and_then(|()| winvd::is_window_on_current_desktop(window));
+        match result {
+            Ok(true) => {}
+            Ok(false) => self.release_focus_from(window),
+            Err(err) => self.handle_management_error(err),
+        }
+        self.refresh_snapshot();
+    }
+
+    /// Without this, keystrokes would keep going to a window the user can no longer see.
+    fn release_focus_from(&self, window: HWND) {
+        unsafe {
+            if root_owner(GetForegroundWindow()) != window {
+                return;
+            }
+            let next = self
+                .scanner
+                .topmost_on_current_desktop()
+                .unwrap_or_else(|| GetShellWindow());
+            let _ = SetForegroundWindow(next);
+        }
+    }
+
+    /// A rejected create, move, or remove does not mean COM tracking is broken, so only a lost
+    /// Explorer connection leaves COM mode.
+    fn handle_management_error(&mut self, err: winvd::Error) {
+        if is_transient_com_error(&err) {
+            self.handle_com_failure(err);
+        } else {
+            self.last_error = Some(format!("desktop management error: {err:?}"));
+        }
+    }
+
     fn handle_step(&mut self, delta: isize) {
         if let Some(next_idx) = self.last_published.adjacent_desktop_index(delta) {
             self.handle_switch(next_idx);
@@ -458,12 +566,24 @@ impl WorkerState {
     }
 }
 
+/// Creates desktops until the 1-based `index` exists and returns its GUID.
+fn ensure_desktop(index: usize) -> Result<GUID, winvd::Error> {
+    let index = index as u32;
+    for _ in winvd::get_desktop_count()?..index {
+        winvd::create_desktop()?;
+    }
+    winvd::get_desktop(index - 1).get_id()
+}
+
+fn root_owner(hwnd: HWND) -> HWND {
+    unsafe { GetAncestor(hwnd, GA_ROOTOWNER) }
+}
+
 fn is_transient_com_error(err: &winvd::Error) -> bool {
     match err {
         winvd::Error::RpcServerNotAvailable | winvd::Error::ComObjectNotConnected => true,
         winvd::Error::ComError(hr) => {
-            // RPC_E_DISCONNECTED (0x80010108) or RPC_S_SERVER_UNAVAILABLE (0x800706BA)
-            hr.0 == -2147417848 || hr.0 == -2147023174
+            is_explorer_unreachable(*hr)
         }
         _ => false,
     }
@@ -479,6 +599,7 @@ fn worker_thread_main(
     windows_build: String,
     force_fallback: bool,
     fallback_keystroke_switch: bool,
+    remove_empty_desktops: bool,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -503,6 +624,7 @@ fn worker_thread_main(
         windows_build,
         force_fallback,
         fallback_keystroke_switch,
+        remove_empty_desktops,
         mode: if force_fallback {
             BackendMode::RegistryFallback
         } else {
@@ -585,6 +707,10 @@ fn worker_thread_main(
             match cmd {
                 WorkerCommand::SwitchToIndex(idx) => state.handle_switch(idx),
                 WorkerCommand::StepRelative(delta) => state.handle_step(delta),
+                WorkerCommand::SwitchOrCreate(index) => state.handle_switch_or_create(index),
+                WorkerCommand::MoveWindow { hwnd, index } => {
+                    state.handle_move_window(HWND(hwnd as *mut _), index)
+                }
                 WorkerCommand::Refresh => {
                     state.scanner.reconnect();
                     need_refresh = true;
@@ -602,6 +728,9 @@ fn worker_thread_main(
                         state.fallback_keystroke_switch = enabled;
                         need_refresh = true;
                     }
+                }
+                WorkerCommand::UpdateRemoveEmpty(enabled) => {
+                    state.remove_empty_desktops = enabled;
                 }
                 WorkerCommand::Shutdown => {
                     running = false;
@@ -671,5 +800,89 @@ fn worker_thread_main(
     unsafe {
         let _ = CloseHandle(reg_event);
         CoUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+
+    fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(value) = probe() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn find_window_of(pid: u32) -> Option<HWND> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindowVisible};
+        let mut previous = HWND::default();
+        loop {
+            let hwnd =
+                unsafe { FindWindowExW(None, previous, w!("#32770"), None) }.ok()?;
+            let mut owner = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+            if owner == pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                return Some(hwnd);
+            }
+            previous = hwnd;
+        }
+    }
+
+    /// Adds and removes one real desktop without switching to it.
+    /// Run with `cargo test -p vdesk-win -- --ignored move_window`.
+    #[test]
+    #[ignore = "changes the virtual desktops of the signed-in user"]
+    fn move_window_creates_the_missing_desktop_and_keeps_the_active_one() {
+        let worker = BackendWorker::start(HWND::default(), 0, false, false, false).unwrap();
+        let before = wait_for("COM mode", || {
+            Some(worker.snapshot()).filter(|s| s.backend_mode == BackendMode::ComFull)
+        });
+        let target = before.desktops.len() + 1;
+
+        let mut app = Command::new("charmap.exe").spawn().unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let window = wait_for("charmap window", || find_window_of(app.id()));
+            worker.send(WorkerCommand::MoveWindow {
+                hwnd: window.0 as isize,
+                index: target,
+            });
+            wait_for("occupied new desktop", || {
+                Some(worker.snapshot())
+                    .filter(|s| s.desktops.len() == target && s.desktops[target - 1].is_occupied)
+            })
+        }));
+
+        let _ = app.kill();
+        let _ = app.wait();
+        let WorkspaceId::Native(active) = &before.active_desktop().unwrap().id else {
+            unreachable!("native worker")
+        };
+        for desktop in winvd::get_desktops().unwrap() {
+            let id = desktop.get_id().unwrap();
+            let existed = before
+                .desktops
+                .iter()
+                .any(|d| d.id == WorkspaceId::Native(guid_to_bytes(&id)));
+            if !existed {
+                winvd::remove_desktop(id, bytes_to_guid(active)).unwrap();
+            }
+        }
+
+        let moved = result.unwrap();
+        assert_eq!(
+            moved.active_desktop().unwrap().id,
+            before.active_desktop().unwrap().id
+        );
+        wait_for("removed desktop", || {
+            (worker.snapshot().desktops.len() == before.desktops.len()).then_some(())
+        });
     }
 }

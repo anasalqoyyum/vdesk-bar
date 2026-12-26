@@ -1,5 +1,5 @@
-use crate::backend::WorkerCommand;
 use crate::config_watch::ConfigWatcher;
+use crate::hotkeys::{DesktopHotkeys, HotkeyAction, HotkeyBindings};
 use crate::ipc_pipe::{IpcPipeServer, PendingIpcRequest};
 use crate::provider::{Provider, Views};
 use crate::renderer::{GraphicsDevice, HostSurface, RenderOutcome};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use vdesk_core::layout::build_animation_targets;
 use vdesk_core::{
     compute_layout, px_to_dip, resolve_config_path, resolve_palette, BarAnimation, BarLayout,
-    BarStyle, ConfigStore, DoctorReport, IpcRequest, IpcResponse, LayoutOptions, RgbColor,
+    BackendMode, BarStyle, ConfigStore, DoctorReport, IpcRequest, IpcResponse, LayoutOptions, RgbColor,
     TaskbarHostDiagnostics, TaskbarTheme, PIPE_NAME,
 };
 use windows::core::{w, PCWSTR};
@@ -35,14 +35,14 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PeekMessageW, PostMessageW,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, LoadIconW, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos,
-    TrackPopupMenuEx, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOP, IDI_APPLICATION,
+    TrackPopupMenuEx, TranslateMessage, ASFW_ANY, CS_HREDRAW, CS_VREDRAW, HWND_TOP, IDI_APPLICATION,
     MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
     PA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC, PM_REMOVE, SWP_NOACTIVATE, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_LBUTTONUP,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_POINTERACTIVATE,
     WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_VISIBLE,
@@ -102,6 +102,7 @@ struct AppState {
     gfx: Option<GraphicsDevice>,
     hosts: HashMap<isize, HostWindow>,
     worker: Provider,
+    hotkeys: DesktopHotkeys,
     _config_watcher: Option<ConfigWatcher>,
     ipc_server: Option<IpcPipeServer>,
     ipc_rx: mpsc::Receiver<PendingIpcRequest>,
@@ -211,6 +212,7 @@ fn run_app_inner(options: AppOptions) -> Result<(), String> {
         gfx,
         hosts: HashMap::new(),
         worker,
+        hotkeys: DesktopHotkeys::new(message_hwnd),
         _config_watcher: config_watcher,
         ipc_server,
         ipc_rx,
@@ -220,6 +222,7 @@ fn run_app_inner(options: AppOptions) -> Result<(), String> {
     state.sync_animation_targets();
     state.reconcile_taskbars();
     state.sync_tray_icon();
+    state.sync_hotkeys();
     state.render_all_hosts();
 
     APP_STATE.with(|cell| {
@@ -269,6 +272,7 @@ fn run_app_inner(options: AppOptions) -> Result<(), String> {
     APP_STATE.with(|cell| {
         if let Some(mut app) = cell.borrow_mut().take() {
             app.remove_tray_icon();
+            app.hotkeys.unregister();
             app.destroy_all_hosts();
             let _ = unsafe { DestroyWindow(app.message_hwnd) };
         }
@@ -635,11 +639,12 @@ impl AppState {
                     return;
                 }
             }
-        } else if let Provider::Native(worker) = &self.worker {
-            worker.send(WorkerCommand::UpdateFallbackKeystroke(
-                cfg.fallback_keystroke_switch,
-            ));
+        } else {
+            self.worker.update_config(cfg);
         }
+        // Retry keys that another program held during the previous attempt.
+        self.hotkeys.unregister();
+        self.sync_hotkeys();
         let _ = sync_launch_at_login(self.config_store.config().launch_at_login);
         self.sync_tray_icon();
         self.sync_animation_targets();
@@ -648,8 +653,42 @@ impl AppState {
 
     fn on_state_updated(&mut self) {
         self.views = self.worker.views();
+        self.sync_hotkeys();
         self.sync_animation_targets();
         self.relayout_and_render_all();
+    }
+
+    /// Registers hotkeys only while they can work, so other programs receive the keys otherwise.
+    fn sync_hotkeys(&mut self) {
+        let management = &self.config_store.config().desktop_management;
+        let bindings = (management.enabled
+            && self.views.cli.backend_mode == BackendMode::ComFull)
+            .then_some(HotkeyBindings {
+                switch: management.switch_modifiers,
+                move_window: management.move_modifiers,
+            });
+        self.hotkeys.sync(bindings);
+    }
+
+    fn hotkey_status(&self) -> &'static str {
+        if !self.config_store.config().desktop_management.enabled {
+            "off"
+        } else if self.hotkeys.is_active() {
+            "active"
+        } else {
+            "inactive (requires workspaceProvider \"native\" and the COM backend)"
+        }
+    }
+
+    fn on_hotkey(&mut self, id: usize) {
+        let Some(action) = HotkeyAction::from_id(id) else {
+            return;
+        };
+        unsafe {
+            // Lets Explorer activate a window on the target desktop instead of flashing it.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            self.worker.manage(action, GetForegroundWindow());
+        }
     }
 
     fn on_taskbar_created(&mut self) {
@@ -709,6 +748,8 @@ impl AppState {
             } else {
                 None
             },
+            desktop_hotkeys: self.hotkey_status().to_owned(),
+            hotkey_errors: self.hotkeys.errors().to_vec(),
             config_path: self.config_store.path().display().to_string(),
             config_exists: self.config_store.exists(),
             config_error: self.config_store.last_error().map(str::to_owned),
@@ -767,7 +808,7 @@ impl AppState {
                     }
                 }
                 IpcRequest::Doctor => IpcResponse::Doctor {
-                    report: self.build_doctor_report(),
+                    report: Box::new(self.build_doctor_report()),
                 },
             };
             let _ = item.reply_tx.send(response);
@@ -991,6 +1032,10 @@ unsafe extern "system" fn message_wnd_proc(
             }
             WM_APP_IPC_REQUEST => {
                 app.drain_ipc_requests();
+                true
+            }
+            WM_HOTKEY => {
+                app.on_hotkey(wparam.0);
                 true
             }
             WM_DISPLAYCHANGE => {

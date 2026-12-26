@@ -1,5 +1,6 @@
 use crate::astur::AsturWorker;
 use crate::backend::{BackendWorker, WorkerCommand};
+use crate::hotkeys::HotkeyAction;
 use std::collections::HashMap;
 use vdesk_core::{
     config::WorkspaceProvider, model::WorkspaceId, BackendMode, Config, DesktopInfo,
@@ -23,6 +24,10 @@ impl Views {
     }
 }
 
+fn removes_empty_desktops(cfg: &Config) -> bool {
+    cfg.desktop_management.enabled && cfg.desktop_management.remove_empty
+}
+
 pub enum Provider {
     Native(BackendWorker),
     Astur(AsturWorker),
@@ -38,13 +43,40 @@ impl Provider {
     ) -> Result<Self, String> {
         match cfg.workspace_provider {
             WorkspaceProvider::Native => {
-                BackendWorker::start(hwnd, msg, fallback, cfg.fallback_keystroke_switch)
-                    .map(Self::Native)
+                BackendWorker::start(
+                    hwnd,
+                    msg,
+                    fallback,
+                    cfg.fallback_keystroke_switch,
+                    removes_empty_desktops(cfg),
+                )
+                .map(Self::Native)
             }
             WorkspaceProvider::Astur => {
                 AsturWorker::start(hwnd, msg, cfg.astur.endpoint.clone(), build.to_owned())
                     .map(Self::Astur)
             }
+        }
+    }
+
+    pub fn update_config(&self, cfg: &Config) {
+        if let Self::Native(worker) = self {
+            worker.send(WorkerCommand::UpdateFallbackKeystroke(
+                cfg.fallback_keystroke_switch,
+            ));
+            worker.send(WorkerCommand::UpdateRemoveEmpty(removes_empty_desktops(cfg)));
+        }
+    }
+
+    pub fn manage(&self, action: HotkeyAction, foreground: HWND) {
+        if let Self::Native(worker) = self {
+            worker.send(match action {
+                HotkeyAction::SwitchTo(index) => WorkerCommand::SwitchOrCreate(index),
+                HotkeyAction::MoveWindowTo(index) => WorkerCommand::MoveWindow {
+                    hwnd: foreground.0 as isize,
+                    index,
+                },
+            });
         }
     }
 

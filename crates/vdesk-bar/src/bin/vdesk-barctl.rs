@@ -222,6 +222,8 @@ fn build_offline_doctor(pipe_err: String) -> DoctorReport {
         active_desktop_index: None,
         astur_error: None,
         last_com_error: Some(pipe_err),
+        desktop_hotkeys: String::new(),
+        hotkey_errors: Vec::new(),
         config_path: config_store.path().display().to_string(),
         config_exists: config_store.exists(),
         config_error: config_store.last_error().map(str::to_owned),

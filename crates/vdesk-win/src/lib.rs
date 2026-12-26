@@ -9,6 +9,8 @@ pub mod backend;
 #[cfg(windows)]
 pub mod config_watch;
 #[cfg(windows)]
+mod hotkeys;
+#[cfg(windows)]
 pub mod ipc_pipe;
 #[cfg(windows)]
 pub mod occupancy;

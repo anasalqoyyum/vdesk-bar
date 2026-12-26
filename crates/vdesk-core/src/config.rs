@@ -2,6 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -211,11 +212,96 @@ impl Default for AsturConfig {
     }
 }
 
+/// Modifier keys written as `"alt+shift"` in the config.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+}
+
+impl Modifiers {
+    pub fn parse(input: &str) -> Result<Self, String> {
+        let mut parsed = Self::default();
+        for key in input.split('+') {
+            match key.trim().to_ascii_lowercase().as_str() {
+                "ctrl" => parsed.ctrl = true,
+                "alt" => parsed.alt = true,
+                "shift" => parsed.shift = true,
+                "win" => parsed.win = true,
+                _ => {
+                    return Err(format!(
+                        "invalid modifiers '{input}': combine ctrl, alt, shift, and win with '+'"
+                    ))
+                }
+            }
+        }
+        if !(parsed.ctrl || parsed.alt || parsed.win) {
+            return Err(format!(
+                "invalid modifiers '{input}': shift alone would block typing symbols"
+            ));
+        }
+        Ok(parsed)
+    }
+}
+
+impl fmt::Display for Modifiers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys = [
+            (self.ctrl, "ctrl"),
+            (self.alt, "alt"),
+            (self.shift, "shift"),
+            (self.win, "win"),
+        ];
+        let enabled: Vec<&str> = keys.iter().filter(|k| k.0).map(|k| k.1).collect();
+        f.write_str(&enabled.join("+"))
+    }
+}
+
+impl Serialize for Modifiers {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Modifiers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct DesktopManagement {
+    pub enabled: bool,
+    pub switch_modifiers: Modifiers,
+    pub move_modifiers: Modifiers,
+    pub remove_empty: bool,
+}
+
+impl Default for DesktopManagement {
+    fn default() -> Self {
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        Self {
+            enabled: false,
+            switch_modifiers: alt,
+            move_modifiers: Modifiers { shift: true, ..alt },
+            remove_empty: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
     pub workspace_provider: WorkspaceProvider,
     pub astur: AsturConfig,
+    pub desktop_management: DesktopManagement,
     pub style: BarStyle,
     pub active_color: ActiveColor,
     pub anchor: Anchor,
@@ -237,6 +323,7 @@ impl Default for Config {
         Self {
             workspace_provider: WorkspaceProvider::Native,
             astur: AsturConfig::default(),
+            desktop_management: DesktopManagement::default(),
             style: BarStyle::Dots,
             active_color: ActiveColor::Neutral,
             anchor: Anchor::TaskbarLeft,
@@ -258,6 +345,7 @@ impl Default for Config {
 const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "workspaceProvider",
     "astur",
+    "desktopManagement",
     "style",
     "activeColor",
     "anchor",
@@ -326,6 +414,12 @@ impl Config {
                         .into(),
                 );
             }
+        }
+        let management = &config.desktop_management;
+        if management.switch_modifiers == management.move_modifiers {
+            return Err(
+                "desktopManagement.switchModifiers and moveModifiers must be different".into(),
+            );
         }
         Ok((config, warnings))
     }
@@ -586,6 +680,32 @@ mod tests {
             r#"{"workspaceProvider":"astur","astur":{"endpoint":"ws://192.168.1.1:1234"}}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn desktop_management_defaults_and_validation() {
+        let (cfg, warnings) =
+            Config::parse_json_str(r#"{"desktopManagement":{"enabled":true}}"#).unwrap();
+        assert!(warnings.is_empty());
+        assert!(cfg.desktop_management.enabled);
+        assert!(cfg.desktop_management.remove_empty);
+        assert_eq!(cfg.desktop_management.switch_modifiers.to_string(), "alt");
+        assert_eq!(cfg.desktop_management.move_modifiers.to_string(), "alt+shift");
+        assert!(!Config::default().desktop_management.enabled);
+
+        let (roundtrip, _) = Config::parse_json_str(&Config::default_json_pretty()).unwrap();
+        assert_eq!(roundtrip, Config::default());
+
+        for rejected in [
+            r#"{"switchModifiers":"hyper"}"#,
+            r#"{"switchModifiers":"shift"}"#,
+            r#"{"switchModifiers":""}"#,
+            r#"{"switchModifiers":"Shift + Alt"}"#,
+            r#"{"removeEmtpy":false}"#,
+        ] {
+            let raw = format!(r#"{{"desktopManagement":{rejected}}}"#);
+            assert!(Config::parse_json_str(&raw).is_err(), "accepted {raw}");
+        }
     }
 
     #[test]

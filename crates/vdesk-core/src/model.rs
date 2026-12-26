@@ -93,6 +93,19 @@ impl DesktopSnapshot {
         self.desktops.iter().find(|d| d.is_active)
     }
 
+    /// Desktops that can be removed without renumbering any other desktop or losing a custom name.
+    pub fn removable_desktops(&self) -> &[DesktopInfo] {
+        if self.active_desktop().is_none() {
+            return &[];
+        }
+        let kept = self
+            .desktops
+            .iter()
+            .rposition(|d| d.is_active || d.is_occupied || d.name.is_some())
+            .map_or(0, |last| last + 1);
+        &self.desktops[kept..]
+    }
+
     pub fn adjacent_desktop_index(&self, delta: isize) -> Option<usize> {
         if self.desktops.is_empty() || delta == 0 {
             return None;
@@ -280,5 +293,40 @@ mod tests {
         assert!(!a.diff_changed(&b));
         b.desktops[0].is_occupied = false;
         assert!(a.diff_changed(&b));
+    }
+
+    #[test]
+    fn removable_desktops_are_only_the_trailing_empty_unnamed_ones() {
+        let snapshot = |flags: &[(bool, bool, Option<&str>)]| DesktopSnapshot {
+            desktops: flags
+                .iter()
+                .enumerate()
+                .map(|(i, &(is_active, is_occupied, name))| DesktopInfo {
+                    id: WorkspaceId::Native([i as u8 + 1; 16]),
+                    index: i + 1,
+                    name: name.map(str::to_owned),
+                    is_active,
+                    is_occupied,
+                })
+                .collect(),
+            ..DesktopSnapshot::empty("test")
+        };
+        let removable = |flags: &[(bool, bool, Option<&str>)]| -> Vec<usize> {
+            snapshot(flags)
+                .removable_desktops()
+                .iter()
+                .map(|d| d.index)
+                .collect()
+        };
+        let active = (true, false, None);
+        let occupied = (false, true, None);
+        let empty = (false, false, None);
+        let named = (false, false, Some("Mail"));
+
+        assert_eq!(removable(&[active, empty, empty]), [2, 3]);
+        assert_eq!(removable(&[active, empty, occupied, empty]), [4]);
+        assert!(removable(&[occupied, empty, active]).is_empty());
+        assert_eq!(removable(&[active, empty, named, empty]), [4]);
+        assert!(removable(&[occupied, empty]).is_empty());
     }
 }
