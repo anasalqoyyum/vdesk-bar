@@ -42,6 +42,10 @@ pub struct DoctorReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub astur_error: Option<String>,
     pub last_com_error: Option<String>,
+    #[serde(default)]
+    pub desktop_hotkeys: String,
+    #[serde(default)]
+    pub hotkey_errors: Vec<String>,
     pub config_path: String,
     pub config_exists: bool,
     pub config_error: Option<String>,
@@ -83,6 +87,12 @@ impl DoctorReport {
             let _ = writeln!(out, "Last COM error: {err}");
         } else {
             let _ = writeln!(out, "Last COM error: none");
+        }
+        if !self.desktop_hotkeys.is_empty() {
+            let _ = writeln!(out, "Desktop hotkeys: {}", self.desktop_hotkeys);
+        }
+        for err in &self.hotkey_errors {
+            let _ = writeln!(out, "Hotkey unavailable: {err}");
         }
         let _ = writeln!(
             out,
@@ -139,7 +149,7 @@ impl DoctorReport {
 pub enum IpcResponse {
     Ok { message: Option<String> },
     Status { snapshot: DesktopSnapshot },
-    Doctor { report: DoctorReport },
+    Doctor { report: Box<DoctorReport> },
     Error { message: String },
 }
 
@@ -210,6 +220,8 @@ mod tests {
             active_desktop_index: Some(1),
             astur_error: None,
             last_com_error: None,
+            desktop_hotkeys: "active".into(),
+            hotkey_errors: vec!["alt+1: Hot key is already registered.".into()],
             config_path: r"C:\Users\doubl\.config\vdesk-bar\config.json".into(),
             config_exists: false,
             config_error: None,
@@ -232,5 +244,6 @@ mod tests {
         assert!(text.contains("Backend: COM"));
         assert!(text.contains(r"\\.\DISPLAY1"));
         assert!(text.contains("dpi=144"));
+        assert!(text.contains("Hotkey unavailable: alt+1"));
     }
 }

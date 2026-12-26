@@ -19,6 +19,7 @@ A Windows 11 taskbar indicator and mouse switcher for native virtual desktops or
 - Three visual styles: `dots` (pill and circles), `numbers`, and `names`.
 - Automatic Windows light/dark taskbar theme tracking and optional Windows accent color.
 - Two-tier virtual desktop backend: `winvd` COM notifications on Windows 11 24H2+ (build 26100.2605+) with automatic registry fallback (`HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops`).
+- Optional [desktop management](docs/configuration.md#desktop-management): Alt+1 to Alt+5 switches to or creates a native desktop, and Alt+Shift+1 to Alt+Shift+5 moves the active window there.
 - Hot-reloaded JSON configuration at `%USERPROFILE%\.config\vdesk-bar\config.json` with no Settings GUI.
 - Companion CLI (`vdesk-barctl`) communicating over a user-scoped named pipe (`\\.\pipe\vdesk-bar`).
 
@@ -95,6 +96,7 @@ Default path: `%USERPROFILE%\.config\vdesk-bar\config.json` (override with `VDES
 | Key | Default | Values |
 | :--- | :--- | :--- |
 | `workspaceProvider` | `"native"` | Choose Windows desktops or `"astur"` workspaces |
+| `desktopManagement` | Disabled | Hotkeys to switch, create, and remove native desktops. See [Desktop management](docs/configuration.md#desktop-management) |
 | `style` | `"dots"` | `"dots"`, `"numbers"`, `"names"` |
 | `activeColor` | `"neutral"` | `"neutral"`, `"accent"`, or hex (`"#E6E6E6"`) |
 | `anchor` | `"taskbar-left"` | `"taskbar-left"`, `"taskbar-right"` |

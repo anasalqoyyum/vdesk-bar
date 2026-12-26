@@ -17,8 +17,9 @@ The project targets Windows 11 (24H2 build 26100.2605 and newer for full COM sup
 ### Non-goals for v1
 
 - Settings GUI window.
-- Window tiling, window snapping, or global hotkey management.
-- Creating, deleting, renaming, or reordering virtual desktops from the bar.
+- Window tiling or window snapping.
+- Renaming or reordering virtual desktops.
+- Creating or deleting virtual desktops, or global hotkeys, outside the opt-in [`desktopManagement`](configuration.md#desktop-management) setting.
 - Windhawk integration or `explorer.exe` XAML injection.
 - Windows 10 support.
 

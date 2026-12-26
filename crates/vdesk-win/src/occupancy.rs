@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::mem::size_of;
-use windows::core::GUID;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::core::{GUID, HRESULT};
+use windows::Win32::Foundation::{BOOL, CO_E_OBJNOTCONNECTED, HWND, LPARAM, RPC_E_DISCONNECTED};
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_APP, DWM_CLOAKED_INHERITED, DWMWA_CLOAKED, DwmGetWindowAttribute,
 };
@@ -9,8 +9,10 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW,
-    GetWindowThreadProcessId, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
+
+const RPC_S_SERVER_UNAVAILABLE: HRESULT = HRESULT(0x8007_06BA_u32 as i32);
 
 pub fn guid_to_bytes(g: &GUID) -> [u8; 16] {
     let mut out = [0u8; 16];
@@ -33,6 +35,7 @@ pub fn bytes_to_guid(bytes: &[u8; 16]) -> GUID {
 pub struct OccupancyScanner {
     vdm: Option<IVirtualDesktopManager>,
     self_pid: u32,
+    last_scan_complete: bool,
 }
 
 impl Default for OccupancyScanner {
@@ -52,7 +55,11 @@ impl OccupancyScanner {
             .ok()
         };
         let self_pid = std::process::id();
-        Self { vdm, self_pid }
+        Self {
+            vdm,
+            self_pid,
+            last_scan_complete: false,
+        }
     }
 
     pub fn reconnect(&mut self) {
@@ -66,8 +73,14 @@ impl OccupancyScanner {
         };
     }
 
+    /// False when Explorer was unreachable during the last scan, so windows may be missing from it.
+    pub fn last_scan_complete(&self) -> bool {
+        self.last_scan_complete
+    }
+
     /// Scans all qualifying visible top-level windows and returns the set of occupied desktop GUIDs.
     pub fn scan(&mut self, active_desktop_id: Option<[u8; 16]>, use_winvd_pin_check: bool) -> HashSet<[u8; 16]> {
+        self.last_scan_complete = false;
         if self.vdm.is_none() {
             self.reconnect();
         }
@@ -75,29 +88,23 @@ impl OccupancyScanner {
             return HashSet::new();
         };
 
-        let mut windows = Vec::<HWND>::with_capacity(64);
-        unsafe {
-            let _ = EnumWindows(
-                Some(collect_top_level_windows),
-                LPARAM(&mut windows as *mut Vec<HWND> as isize),
-            );
-        }
-
         let mut occupied = HashSet::new();
-        for hwnd in windows {
+        let mut complete = true;
+        for hwnd in top_level_windows() {
             if !self.is_candidate_window(hwnd) {
                 continue;
             }
 
             let guid = match unsafe { vdm.GetWindowDesktopId(hwnd) } {
                 Ok(g) if g != GUID::zeroed() => g,
-                _ => continue,
+                Ok(_) => continue,
+                Err(err) => {
+                    complete &= !is_explorer_unreachable(err.code());
+                    continue;
+                }
             };
 
-            if use_winvd_pin_check
-                && (winvd::is_pinned_window(hwnd).unwrap_or(false)
-                    || winvd::is_pinned_app(hwnd).unwrap_or(false))
-            {
+            if use_winvd_pin_check && is_pinned(hwnd) {
                 continue;
             }
 
@@ -120,10 +127,26 @@ impl OccupancyScanner {
             occupied.insert(desktop_bytes);
         }
 
+        self.last_scan_complete = complete;
         occupied
     }
 
-    fn is_candidate_window(&self, hwnd: HWND) -> bool {
+    /// Returns the frontmost restored window on the current desktop.
+    pub fn topmost_on_current_desktop(&self) -> Option<HWND> {
+        let vdm = self.vdm.as_ref()?;
+        top_level_windows().into_iter().find(|&hwnd| {
+            self.is_candidate_window(hwnd)
+                && get_cloaked_flags(hwnd) == 0
+                && unsafe {
+                    !IsIconic(hwnd).as_bool()
+                        && vdm
+                            .IsWindowOnCurrentVirtualDesktop(hwnd)
+                            .is_ok_and(|on_current| on_current.as_bool())
+                }
+        })
+    }
+
+    pub fn is_candidate_window(&self, hwnd: HWND) -> bool {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() {
                 return false;
@@ -168,6 +191,30 @@ impl OccupancyScanner {
             true
         }
     }
+}
+
+pub fn is_pinned(hwnd: HWND) -> bool {
+    winvd::is_pinned_window(hwnd).unwrap_or(false) || winvd::is_pinned_app(hwnd).unwrap_or(false)
+}
+
+pub fn is_explorer_unreachable(code: HRESULT) -> bool {
+    [
+        RPC_E_DISCONNECTED,
+        CO_E_OBJNOTCONNECTED,
+        RPC_S_SERVER_UNAVAILABLE,
+    ]
+    .contains(&code)
+}
+
+fn top_level_windows() -> Vec<HWND> {
+    let mut windows = Vec::<HWND>::with_capacity(64);
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_top_level_windows),
+            LPARAM(&mut windows as *mut Vec<HWND> as isize),
+        );
+    }
+    windows
 }
 
 fn get_cloaked_flags(hwnd: HWND) -> u32 {
