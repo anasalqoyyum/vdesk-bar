@@ -794,9 +794,15 @@ fn worker_thread_main(
         }
     }
 
-    WINVD_WAKE_EVENT.store(0, Ordering::Release);
-    state.com_listener = None;
-    state.reg_watch = None;
+    // A replacement worker may already have stored its own event.
+    let _ = WINVD_WAKE_EVENT.compare_exchange(
+        wake_event.0 as usize,
+        0,
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
+    // COM pointers must be released before CoUninitialize.
+    drop(state);
     unsafe {
         let _ = CloseHandle(reg_event);
         CoUninitialize();

@@ -294,12 +294,16 @@ mod tests {
     }
 
     #[test]
-    fn subscribes_again_after_disconnect_and_waits_for_events_to_change_focus() {
+    fn falls_back_to_native_until_astur_reconnects_and_waits_for_events_to_change_focus() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
-        let provider = Provider::Astur(
-            AsturWorker::start(HWND::default(), 0, endpoint, "test".into()).unwrap(),
-        );
+        let mut provider = Provider::Astur {
+            worker: AsturWorker::start(HWND::default(), 0, endpoint, "test".into()).unwrap(),
+            native: None,
+        };
+        let sync = |provider: &mut Provider| {
+            provider.sync_native_fallback(HWND::default(), 0, true, &Config::default())
+        };
         let connect = || {
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -314,6 +318,8 @@ mod tests {
         };
         let mut ws = connect();
         let views = wait_for(&provider, |v| v.cli.can_switch);
+        sync(&mut provider);
+        assert_eq!(provider.views().cli.backend_mode, BackendMode::Astur);
         provider.switch(&views.cli.desktops[1]);
         respond(&mut ws, "command focus --workspace m22-w2", json!({}));
         provider.step(views.monitor(11).unwrap(), 1);
@@ -328,7 +334,20 @@ mod tests {
         let offline = wait_for(&provider, |v| !v.cli.can_switch);
         assert_eq!(offline.cli.backend_mode, BackendMode::Astur);
         assert!(offline.monitors.is_empty());
+        sync(&mut provider);
+        let native = provider.views();
+        assert_ne!(native.cli.backend_mode, BackendMode::Astur);
+        assert!(native.monitor(11).is_some());
+        assert!(provider.astur_error().is_some());
         let _reconnected = connect();
-        wait_for(&provider, |v| v.cli.can_switch);
+        let start = std::time::Instant::now();
+        while provider.astur_error().is_some() {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::sleep(Duration::from_millis(10));
+        }
+        sync(&mut provider);
+        let restored = provider.views();
+        assert_eq!(restored.cli.backend_mode, BackendMode::Astur);
+        assert!(restored.cli.can_switch);
     }
 }

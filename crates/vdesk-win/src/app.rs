@@ -621,7 +621,7 @@ impl AppState {
         let _ = self.config_store.reload();
         let cfg = self.config_store.config();
         if cfg.workspace_provider != previous.workspace_provider
-            || (matches!(self.worker, Provider::Astur(_)) && cfg.astur != previous.astur)
+            || (matches!(self.worker, Provider::Astur { .. }) && cfg.astur != previous.astur)
         {
             match Provider::start(
                 self.message_hwnd,
@@ -652,6 +652,12 @@ impl AppState {
     }
 
     fn on_state_updated(&mut self) {
+        self.worker.sync_native_fallback(
+            self.message_hwnd,
+            WM_APP_STATE_UPDATED,
+            self.options.force_fallback,
+            self.config_store.config(),
+        );
         self.views = self.worker.views();
         self.sync_hotkeys();
         self.sync_animation_targets();
@@ -676,7 +682,7 @@ impl AppState {
         } else if self.hotkeys.is_active() {
             "active"
         } else {
-            "inactive (requires workspaceProvider \"native\" and the COM backend)"
+            "inactive (requires Windows desktops and the COM backend)"
         }
     }
 
@@ -707,6 +713,7 @@ impl AppState {
     }
 
     fn build_doctor_report(&self) -> DoctorReport {
+        let shows_astur = self.views.cli.backend_mode == BackendMode::Astur;
         let mut taskbars: Vec<TaskbarHostDiagnostics> = self
             .hosts
             .values()
@@ -718,7 +725,7 @@ impl AppState {
                 dpi: h.taskbar.dpi,
                 rect: h.rect,
                 is_primary: h.taskbar.is_primary,
-                astur_workspaces: matches!(self.worker, Provider::Astur(_)).then(|| {
+                astur_workspaces: shows_astur.then(|| {
                     self.views
                         .monitors
                         .get(&h.taskbar.monitor_handle)
@@ -738,16 +745,12 @@ impl AppState {
             force_fallback: self.options.force_fallback,
             desktop_count: self.views.cli.desktops.len(),
             active_desktop_index: self.views.cli.active_desktop().map(|d| d.index),
-            last_com_error: if matches!(self.worker, Provider::Native(_)) {
-                self.views.cli.last_error.clone()
-            } else {
+            last_com_error: if shows_astur {
                 None
-            },
-            astur_error: if matches!(self.worker, Provider::Astur(_)) {
-                self.views.cli.last_error.clone()
             } else {
-                None
+                self.views.cli.last_error.clone()
             },
+            astur_error: self.worker.astur_error(),
             desktop_hotkeys: self.hotkey_status().to_owned(),
             hotkey_errors: self.hotkeys.errors().to_vec(),
             config_path: self.config_store.path().display().to_string(),
@@ -774,7 +777,7 @@ impl AppState {
                 IpcRequest::Switch { index } => {
                     let view = &self.views.cli;
                     match view.desktops.iter().find(|d| d.index == index) {
-                        _ if !view.can_switch && matches!(self.worker, Provider::Astur(_)) =>
+                        _ if !view.can_switch && view.backend_mode == BackendMode::Astur =>
                             IpcResponse::Error { message: view.status_summary() },
                         None => IpcResponse::Error {
                             message: format!("desktop index {index} out of range (1..={})",view.desktops.len()),

@@ -79,14 +79,12 @@ impl DoctorReport {
                 .map(|i| i.to_string())
                 .unwrap_or_else(|| "none".to_owned())
         );
-        if self.backend_mode == BackendMode::Astur {
-            if let Some(err) = &self.astur_error {
-                let _ = writeln!(out, "Astur unavailable: {err}");
-            }
-        } else if let Some(err) = &self.last_com_error {
+        if let Some(err) = &self.astur_error {
+            let _ = writeln!(out, "Astur unavailable: {err}");
+        }
+        if self.backend_mode != BackendMode::Astur {
+            let err = self.last_com_error.as_deref().unwrap_or("none");
             let _ = writeln!(out, "Last COM error: {err}");
-        } else {
-            let _ = writeln!(out, "Last COM error: none");
         }
         if !self.desktop_hotkeys.is_empty() {
             let _ = writeln!(out, "Desktop hotkeys: {}", self.desktop_hotkeys);

@@ -21,7 +21,7 @@ If the file does not exist, `vdesk-bar` runs with defaults and does not create a
 
 | Key | Type | Default | Accepted values | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `workspaceProvider` | string | `"native"` | `"native"`, `"astur"` | Select Windows virtual desktops or Astur workspaces. |
+| `workspaceProvider` | string | `"native"` | `"native"`, `"astur"` | Select Windows virtual desktops or Astur workspaces. `"astur"` uses Windows desktops while Astur is unavailable. |
 | `astur` | object | `{"endpoint":"ws://127.0.0.1:6123"}` | A loopback IP address and port using `ws://` | The port must match Astur's `yasb_port`. |
 | `desktopManagement` | object | Disabled | See [Desktop management](#desktop-management) | Hotkeys that switch, create, and remove Windows virtual desktops. |
 | `style` | string | `"dots"` | `"dots"`, `"numbers"`, `"names"` | Visual indicator style on the taskbar. |
@@ -65,13 +65,15 @@ Each taskbar shows the workspaces Astur assigns to that monitor. The bar matches
 - With `workspace_mode = shared`, Astur distributes global workspace numbers across monitors. A taskbar can show 1, 3 and 5 while another shows 2, 4 and 6. `vdesk-barctl status` lists all numbers and marks the focused workspace. `vdesk-barctl switch 3` targets global workspace 3.
 - With `workspace_mode = per_monitor`, each monitor starts at 1. Both CLI commands use Astur's focused monitor. Moving the pointer alone does not select a CLI target.
 
-The bar subscribes to changes and queries Astur after each event. A switch request queues a command. The indicator changes when Astur reports the new state. If Astur disconnects, the strips clear and the bar retries every two seconds. Run `vdesk-barctl status` or `vdesk-barctl doctor` to see the error. The latter also lists workspace numbers per taskbar.
+The bar subscribes to changes and queries Astur after each event. A switch request queues a command. The indicator changes when Astur reports the new state. `vdesk-barctl doctor` lists workspace numbers per taskbar.
+
+If Astur is not running or disconnects, the bar tracks Windows virtual desktops instead, as it does with `workspaceProvider` set to `"native"`. Clicks, scrolling, CLI commands and [desktop management](#desktop-management) then act on Windows desktops. The bar retries Astur every two seconds and returns to its workspaces when it connects. Run `vdesk-barctl doctor` to see the Astur error.
 
 Set `workspaceProvider` back to `"native"` to resume Windows desktop tracking. Both settings hot-reload. The providers never synchronize workspaces or switch each other's desktops.
 
 ## Desktop management
 
-With `workspaceProvider` set to `"native"`, `vdesk-bar` can register global hotkeys for Windows virtual desktops 1 to 5. This is off by default.
+While the bar shows Windows virtual desktops, `vdesk-bar` can register global hotkeys for desktops 1 to 5. This is off by default.
 
 ```json
 {
@@ -94,10 +96,10 @@ With `workspaceProvider` set to `"native"`, `vdesk-bar` can register global hotk
 `shift` cannot be the only modifier, and the two modifier settings must differ. An unknown key or invalid value inside `desktopManagement` is a config error.
 
 - **Creation.** If the desktop does not exist, `vdesk-bar` creates every desktop up to that number. Windows numbers desktops by position, so pressing Alt+5 with two desktops creates 3, 4, and 5.
-- **Removal.** Switching desktops by any method removes empty desktops after the last one that is active, has windows, or has a custom name. Empty desktops before that point stay, so the other desktops keep their numbers. This includes empty desktops you created yourself.
+- **Removal.** Switching desktops by any method removes empty desktops after the last one that is active, has windows, or has a custom name. Empty desktops before that point stay, so the other desktops keep their numbers. This includes empty desktops you created yourself. If Astur is running but the bar cannot reach it, windows on hidden Astur workspaces do not count, so their desktop can be removed.
 - **Windows that do not move.** Windows pinned to all desktops and windows the occupancy indicator ignores, such as tool windows, stay in place. Moving a dialog moves the window that owns it.
 - **Conflicts.** A registered hotkey no longer reaches other programs. If another program already registered a key, `vdesk-barctl doctor` lists it. Close that program or change the modifiers, then reload the config to retry.
-- **Fallback mode.** The hotkeys need the COM backend. `vdesk-bar` releases them in registry fallback mode and with `workspaceProvider` set to `"astur"`.
+- **Fallback mode.** The hotkeys need the COM backend. `vdesk-bar` releases them in registry fallback mode and while Astur is connected.
 
 ## Per-monitor overrides
 
